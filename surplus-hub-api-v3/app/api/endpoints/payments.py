@@ -1,4 +1,5 @@
 import json
+import os
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -37,9 +38,13 @@ def _page(query, order_by, schema, page: int, limit: int) -> dict:
 
 
 def _block_sandbox_outside_local() -> None:
-    """운영 환경에서 과금 없는 sandbox 결제가 실제 결제처럼 처리되지 않게 막는다."""
+    """운영 환경에서 과금 없는 sandbox 결제가 실제 결제처럼 처리되지 않게 막는다.
+
+    Railway가 넣어 주는 변수도 본다. APP_ENV를 빠뜨리면 기본값 local로 배포되기 때문이다.
+    """
+    on_railway = os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_ENVIRONMENT_NAME")
     if (
-        settings.APP_ENV.lower() not in ("local", "test")
+        (on_railway or settings.APP_ENV.lower() not in ("local", "test"))
         and settings.PG_MODE == "sandbox"
         and not settings.ALLOW_SANDBOX_PAYMENTS
     ):
