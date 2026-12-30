@@ -34,6 +34,15 @@ const NAV_ITEMS = [
     ),
   },
   {
+    href: "/admin/settlements",
+    label: "정산 관리",
+    icon: (
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" className="w-5 h-5">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 8.25h19.5M2.25 9h19.5m-16.5 5.25h6m-6 2.25h3m-3.75 3h15a2.25 2.25 0 0 0 2.25-2.25V6.75A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25v10.5A2.25 2.25 0 0 0 4.5 19.5Z" />
+      </svg>
+    ),
+  },
+  {
     href: "/admin/notifications",
     label: "푸시 알림",
     icon: (
@@ -71,12 +80,12 @@ function AdminGuard({ children }: { children: ReactNode }) {
         <div className="w-full max-w-sm rounded-card border border-line-2 bg-surface p-8 text-center">
           <h1 className="text-[22px] font-extrabold tracking-[-0.6px] text-foreground">접근 권한이 없습니다</h1>
           <p className="mt-2 text-sm text-muted-foreground">관리자 계정으로 로그인이 필요합니다.</p>
-          <a
+          <Link
             href="/sign-in"
             className="mt-5 inline-block rounded-btn bg-primary px-5 py-3 text-sm font-bold text-primary-foreground hover:bg-primary-dark min-h-[48px] active:bg-primary-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             로그인 하러 가기
-          </a>
+          </Link>
         </div>
       </div>
     );
@@ -92,12 +101,12 @@ function AdminGuard({ children }: { children: ReactNode }) {
         <div className="w-full max-w-sm rounded-card border border-line-2 bg-surface p-8 text-center">
           <h1 className="text-[22px] font-extrabold tracking-[-0.6px] text-foreground">관리자 권한이 필요합니다</h1>
           <p className="mt-2 text-sm text-muted-foreground">이 페이지는 관리자만 접근할 수 있습니다.</p>
-          <a
+          <Link
             href="/"
             className="mt-5 inline-block rounded-btn bg-primary px-5 py-3 text-sm font-bold text-primary-foreground hover:bg-primary-dark min-h-[48px] active:bg-primary-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             홈으로 돌아가기
-          </a>
+          </Link>
         </div>
       </div>
     );

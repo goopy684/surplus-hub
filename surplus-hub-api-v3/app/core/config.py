@@ -91,6 +91,16 @@ class Settings(BaseSettings):
     # Expo push (optional — Expo accepts unauthenticated sends)
     EXPO_ACCESS_TOKEN: Optional[str] = None
 
+    # 결제(PG)·세금계산서. sandbox는 외부 호출도 과금도 하지 않는다.
+    # production 전환은 PG 가맹심사(SH-20) 후 TOSS_SECRET_KEY와 함께 설정한다.
+    PG_MODE: str = "sandbox"  # sandbox | production
+    # local/test 밖에서 sandbox 결제를 쓰려면 명시적으로 켜야 한다 (기본 503, fail-closed)
+    ALLOW_SANDBOX_PAYMENTS: bool = False
+    TOSS_SECRET_KEY: Optional[str] = None
+    # 미설정이면 결제 웹훅은 503으로 닫힌다 (fail-closed)
+    TOSS_WEBHOOK_SECRET: Optional[str] = None
+    TAX_INVOICE_PROVIDER: str = "sandbox"
+
     # AI Services
     APP_ENV: str = "local"  # local | dev | stage | prod
     AI_PROVIDER: str = "default"  # default | vertex | openrouter
