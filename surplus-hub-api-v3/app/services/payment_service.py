@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.permissions import check_permission
 from app.models import payment as m
 from app.models.admin import AdminAuditLog
@@ -215,8 +216,18 @@ def cancel_payment(db: Session, actor: User, ip: Optional[str], order_id: str, r
     return payment
 
 
+def _webhook_payment_key(event: dict) -> str:
+    payment_key = event.get("paymentKey")
+    if not isinstance(payment_key, str) or not 0 < len(payment_key) <= 200:
+        raise HTTPException(status_code=400, detail="paymentKey가 필요합니다")
+    return payment_key
+
+
 def handle_toss_webhook(db: Session, payload: dict) -> Optional[Payment]:
-    """서명 검증을 통과한 웹훅 처리. 역행·지연·중복 이벤트는 상태를 바꾸지 않는다."""
+    """서명 검증을 통과한 웹훅 처리. 역행·지연·중복 이벤트는 상태를 바꾸지 않는다.
+
+    운영에서는 본문을 믿지 않고 토스 단건 조회 결과의 상태·금액만 쓴다.
+    """
     nested = payload.get("data")
     event: dict[str, Any] = nested if isinstance(nested, dict) else payload
     order_id = event.get("orderId")
@@ -224,15 +235,22 @@ def handle_toss_webhook(db: Session, payload: dict) -> Optional[Payment]:
         raise HTTPException(status_code=400, detail="orderId가 필요합니다")
     payment = _lock_or_404(db, Payment, Payment.order_id == order_id)
 
-    status = event.get("status")
+    status, amount = event.get("status"), event.get("totalAmount", event.get("amount"))
+    if settings.PG_MODE == "production":
+        try:
+            remote = pg_provider.get_payment(payment_key=_webhook_payment_key(event)) or {}
+        except PGProviderError as e:
+            db.rollback()
+            raise HTTPException(status_code=502, detail=str(e))
+        if remote.get("orderId") != payment.order_id:
+            raise HTTPException(status_code=400, detail="PG 결제의 주문번호가 일치하지 않습니다")
+        status, amount = remote.get("status"), remote.get("totalAmount")
+
     if status == "DONE":
-        if event.get("totalAmount", event.get("amount")) != payment.amount:
+        if amount != payment.amount:
             raise HTTPException(status_code=400, detail="결제 금액이 주문과 다릅니다")
         if payment.status == m.PENDING:
-            payment_key = event.get("paymentKey")
-            if not isinstance(payment_key, str) or not 0 < len(payment_key) <= 200:
-                raise HTTPException(status_code=400, detail="paymentKey가 필요합니다")
-            _hold_escrow(payment, payment_key)
+            _hold_escrow(payment, _webhook_payment_key(event))
         elif payment.status in (m.CANCELLED, m.REFUNDED):
             # 돈은 승인됐는데 우리 쪽은 닫힌 결제 — 자동 처리하지 않고 사람이 확인하게 남긴다
             logger.warning("toss webhook DONE ignored: payment %s is %s", payment.id, payment.status)

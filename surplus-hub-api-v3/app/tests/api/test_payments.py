@@ -1,4 +1,4 @@
-"""에스크로 결제·정산·세금계산서 (SH-24~SH-27) — .harness/plan.md AC-2~AC-5.
+"""에스크로 결제·정산·세금계산서 (SH-24~SH-27) — .harness/plan.md AC-2~AC-5, AC-7.
 
 테스트 DB는 세션 전체가 공유하므로 테스트마다 새 구매자·판매자·거래를 만든다.
 """
@@ -7,11 +7,13 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import count
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from app.core.config import settings
@@ -347,6 +349,22 @@ def test_payments_open_when_guard_does_not_apply(deal, env, mode, allow):
         assert d.held().cancel().json()["data"]["status"] == "REFUNDED"
 
 
+@pytest.mark.parametrize("var", ["RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME"])
+def test_sandbox_payments_blocked_on_railway_even_if_app_env_is_local(deal, var):
+    """APP_ENV를 빠뜨려 기본값 local로 배포돼도 막는다."""
+    fresh, pending, held = deal(), deal(), deal().held()
+    pending.prepare()
+    with patch.object(settings, "APP_ENV", "local"), patch.object(settings, "PG_MODE", "sandbox"), \
+            patch.dict(os.environ, {var: "production"}):
+        with patch.object(settings, "ALLOW_SANDBOX_PAYMENTS", False):
+            for res in (fresh.prepare(), pending.confirm(), held.cancel()):
+                assert res.status_code == 503
+        assert (pending.row.status, held.row.status) == ("PENDING", "ESCROW_HELD")
+        with patch.object(settings, "ALLOW_SANDBOX_PAYMENTS", True):
+            for res in (fresh.prepare(), pending.confirm(), held.cancel()):
+                assert res.status_code == 200
+
+
 def test_sandbox_payments_not_allowed_by_default():
     assert type(settings).model_fields["ALLOW_SANDBOX_PAYMENTS"].default is False
 
@@ -477,6 +495,69 @@ def test_webhook_canceled(deal, before, after):
     d.force(before)
     assert d.webhook("CANCELED").status_code == 200
     assert d.row.status == after
+
+
+# ─── AC-7 운영 웹훅: 토스 단건 조회 교차 검증 ────────────────────────────────
+
+def _changed(d, remote, **over):
+    """운영 모드에서 totalAmount 없는 PAYMENT_STATUS_CHANGED를 보낸다. remote는 단건 조회 결과(또는 예외)."""
+    data = {"orderId": d.order_id, "status": "DONE", "paymentKey": d.key, **over}
+    with patch.object(settings, "PG_MODE", "production"), \
+            patch.object(pg_provider, "get_payment", side_effect=[remote]) as call:
+        res = _webhook(d.client, {"eventType": "PAYMENT_STATUS_CHANGED", "data": data})
+    return res, call
+
+
+def _remote(d, **over):
+    return {"orderId": d.order_id, "status": "DONE", "totalAmount": d.price, **over}
+
+
+def test_production_webhook_done_uses_remote_payment(deal):
+    d = deal()
+    d.prepare()
+    res, call = _changed(d, _remote(d))
+    assert res.status_code == 200
+    call.assert_called_once_with(payment_key=d.key)
+    assert (d.row.status, d.row.pg_payment_key) == ("ESCROW_HELD", d.key) and d.row.paid_at
+
+
+@pytest.mark.parametrize("over", [
+    {"totalAmount": 1}, {"totalAmount": None}, {"orderId": "SH-other"}, {"orderId": None},
+])
+def test_production_webhook_rejects_remote_mismatch(deal, over):
+    d = deal()
+    d.prepare()
+    # 본문이 맞는 금액을 주장해도 조회 결과가 우선한다
+    assert _changed(d, _remote(d, **over), totalAmount=d.price)[0].status_code == 400
+    assert (d.row.status, d.row.pg_payment_key) == ("PENDING", None)
+
+
+def test_production_webhook_lookup_failure_keeps_state(deal):
+    d = deal()
+    d.prepare()
+    assert _changed(d, PGProviderError("조회 실패"))[0].status_code == 502
+    assert (d.row.status, d.row.pg_payment_key) == ("PENDING", None)
+
+
+def test_production_webhook_remote_status_wins_over_body(deal):
+    held, pending = deal().held(), deal()
+    pending.prepare()
+    # 본문은 DONE이지만 실제로는 취소된 결제
+    assert _changed(held, _remote(held, status="CANCELED"))[0].status_code == 200
+    assert held.row.status == "REFUNDED" and held.row.cancelled_at
+    assert _changed(pending, _remote(pending, status="IN_PROGRESS"))[0].status_code == 200
+    assert pending.row.status == "PENDING"
+
+
+@pytest.mark.parametrize("key", [None, "", 1, "k" * 201])
+def test_production_webhook_requires_payment_key(deal, key):
+    d = deal()
+    d.prepare()
+    for status in ("DONE", "CANCELED"):
+        res, call = _changed(d, _remote(d), status=status, paymentKey=key)
+        assert res.status_code == 400
+        call.assert_not_called()
+    assert d.row.status == "PENDING"
 
 
 # ─── AC-2 조회 ───────────────────────────────────────────────────────────────
@@ -789,3 +870,24 @@ def test_sandbox_never_calls_network_and_production_fails_closed():
             post.return_value = _Response({"status": "CANCELED"})
             toss.cancel(payment_key="a/b", reason="r")
             assert post.call_args.args[0].endswith("/a%2Fb/cancel")
+
+
+def test_get_payment_adapter():
+    toss = TossPaymentsProvider()
+    with patch("app.services.pg_provider.httpx.get") as get:
+        assert toss.get_payment(payment_key="pk") is None  # sandbox
+        get.assert_not_called()
+
+        with patch.object(settings, "PG_MODE", "production"), patch.object(settings, "TOSS_SECRET_KEY", "sk"):
+            get.return_value = _Response({"status": "DONE"})
+            assert toss.get_payment(payment_key="a/b") == {"status": "DONE"}
+            get.assert_called_once_with(
+                "https://api.tosspayments.com/v1/payments/a%2Fb", auth=("sk", ""), timeout=30,
+            )
+            get.return_value = _Response(["not a dict"])
+            with pytest.raises(PGProviderError):
+                toss.get_payment(payment_key="pk")
+            for error in (httpx.ConnectTimeout("timeout"), ValueError("bad json")):
+                get.side_effect = error
+                with pytest.raises(PGProviderError):
+                    toss.get_payment(payment_key="pk")

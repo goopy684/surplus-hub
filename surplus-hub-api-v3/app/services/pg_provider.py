@@ -8,7 +8,7 @@ import base64
 import hashlib
 import hmac
 from datetime import datetime, timezone
-from typing import Protocol
+from typing import Any, Callable, Optional, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -29,6 +29,8 @@ class PGProvider(Protocol):
     def confirm(self, *, payment_key: str, order_id: str, amount: int) -> None: ...
 
     def cancel(self, *, payment_key: str, reason: str) -> None: ...
+
+    def get_payment(self, *, payment_key: str) -> Optional[dict]: ...
 
     def verify_webhook(
         self, raw_body: bytes, signature: str, secret: str, transmission_time: str = "",
@@ -58,6 +60,12 @@ class TossPaymentsProvider:
         )
         if data.get("status") != "CANCELED":
             raise PGProviderError("PG 취소가 완료되지 않았습니다")
+
+    def get_payment(self, *, payment_key: str) -> Optional[dict]:
+        """결제 단건 조회. sandbox에는 조회할 원본이 없어 None."""
+        if self._sandbox():
+            return None
+        return self._send(httpx.get, f"/{quote(payment_key, safe='')}")
 
     def verify_webhook(
         self, raw_body: bytes, signature: str, secret: str, transmission_time: str = "",
@@ -99,13 +107,13 @@ class TossPaymentsProvider:
             raise PGProviderError("PG 설정이 올바르지 않습니다 (PG_MODE / TOSS_SECRET_KEY)")
         return False
 
+    def _post(self, path: str, body: dict, *, idempotency_key: str) -> dict:
+        return self._send(httpx.post, path, json=body, headers={"Idempotency-Key": idempotency_key})
+
     @staticmethod
-    def _post(path: str, body: dict, *, idempotency_key: str) -> dict:
+    def _send(method: Callable[..., httpx.Response], path: str, **kwargs: Any) -> dict:
         try:
-            response = httpx.post(
-                TOSS_API_BASE + path, json=body, auth=(settings.TOSS_SECRET_KEY, ""),
-                headers={"Idempotency-Key": idempotency_key}, timeout=30,
-            )
+            response = method(TOSS_API_BASE + path, auth=(settings.TOSS_SECRET_KEY, ""), timeout=30, **kwargs)
             response.raise_for_status()
             data = response.json()
         except (httpx.HTTPError, ValueError) as e:
