@@ -4,8 +4,10 @@ PG_MODE=sandbox는 외부 호출 없이 승인·취소를 흉내 낸다(과금 �
 실 API 호출은 PG_MODE=production이고 TOSS_SECRET_KEY가 있을 때만 나간다.
 """
 
+import base64
 import hashlib
 import hmac
+from datetime import datetime, timezone
 from typing import Protocol
 from urllib.parse import quote
 
@@ -14,6 +16,7 @@ import httpx
 from app.core.config import settings
 
 TOSS_API_BASE = "https://api.tosspayments.com/v1/payments"
+WEBHOOK_TOLERANCE_SECONDS = 300
 
 
 class PGProviderError(Exception):
@@ -27,7 +30,9 @@ class PGProvider(Protocol):
 
     def cancel(self, *, payment_key: str, reason: str) -> None: ...
 
-    def verify_webhook(self, raw_body: bytes, signature: str, secret: str) -> bool: ...
+    def verify_webhook(
+        self, raw_body: bytes, signature: str, secret: str, transmission_time: str = "",
+    ) -> bool: ...
 
 
 class TossPaymentsProvider:
@@ -54,10 +59,37 @@ class TossPaymentsProvider:
         if data.get("status") != "CANCELED":
             raise PGProviderError("PG 취소가 완료되지 않았습니다")
 
-    def verify_webhook(self, raw_body: bytes, signature: str, secret: str) -> bool:
-        """원문 바이트의 HMAC-SHA256(hex)을 상수시간으로 비교한다."""
-        expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected.encode(), signature.encode())
+    def verify_webhook(
+        self, raw_body: bytes, signature: str, secret: str, transmission_time: str = "",
+    ) -> bool:
+        """토스 규격: HMAC-SHA256(보안 키, "{원문}:{전송 시각}")을 `v1:<base64>` 목록과 비교한다.
+
+        보안 키 교체 중에는 서명이 쉼표로 여러 개 온다. 하나라도 맞으면 통과한다.
+        """
+        if not (signature and secret and transmission_time):
+            return False
+        try:
+            sent_at = datetime.fromisoformat(transmission_time)  # Python 3.11+는 끝의 Z도 읽는다
+        except ValueError:
+            return False
+        if sent_at.tzinfo is None:
+            return False
+        if abs((datetime.now(timezone.utc) - sent_at).total_seconds()) > WEBHOOK_TOLERANCE_SECONDS:
+            return False  # 재전송 공격 방지
+
+        message = raw_body + b":" + transmission_time.encode("utf-8")
+        expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).digest()
+        for part in signature.split(","):
+            part = part.strip()
+            if not part.startswith("v1:"):
+                continue
+            try:
+                decoded = base64.b64decode(part[3:], validate=True)
+            except ValueError:  # binascii.Error 포함
+                continue
+            if hmac.compare_digest(expected, decoded):
+                return True
+        return False
 
     @staticmethod
     def _sandbox() -> bool:

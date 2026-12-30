@@ -3,6 +3,7 @@
 테스트 DB는 세션 전체가 공유하므로 테스트마다 새 구매자·판매자·거래를 만든다.
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -131,13 +132,27 @@ def deal(client, db):
     return lambda **kw: Deal(client, db, **kw)
 
 
-def _webhook(client, payload, *, secret=SECRET, signature=None):
-    raw = json.dumps(payload, indent=1).encode()  # 재직렬화하면 달라지는 원문
-    signature = signature or hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest().encode()
+def _sent_at(**ago) -> str:
+    return (datetime.now(timezone.utc) - timedelta(**ago)).isoformat()
+
+
+def _sign(raw: bytes, sent_at: str, secret=SECRET) -> str:
+    """토스 규격: v1:base64(HMAC-SHA256(보안 키, "{원문}:{전송 시각}"))"""
+    digest = hmac.new(secret.encode(), raw + b":" + sent_at.encode(), hashlib.sha256).digest()
+    return "v1:" + base64.b64encode(digest).decode()
+
+
+def _post_webhook(client, raw: bytes, signature=None, sent_at=None):
+    headers = {"tosspayments-webhook-signature": signature, "tosspayments-webhook-transmission-time": sent_at}
     with patch.object(settings, "TOSS_WEBHOOK_SECRET", SECRET):
         return client.post(
-            f"{PAY}/webhook/toss", content=raw, headers={b"TossPayments-Webhook-Signature": signature},
+            f"{PAY}/webhook/toss", content=raw, headers={k: v for k, v in headers.items() if v is not None},
         )
+
+
+def _webhook(client, payload):
+    raw, sent_at = json.dumps(payload, indent=1).encode(), _sent_at()  # 재직렬화하면 달라지는 원문
+    return _post_webhook(client, raw, _sign(raw, sent_at), sent_at)
 
 
 def _audits(db, action, target_id) -> int:
@@ -338,18 +353,73 @@ def test_sandbox_payments_not_allowed_by_default():
 
 # ─── AC-2 webhook ────────────────────────────────────────────────────────────
 
-def test_webhook_fails_closed_without_secret(client):
-    with patch.object(settings, "TOSS_WEBHOOK_SECRET", None):
-        assert client.post(f"{PAY}/webhook/toss", content=b"not json").status_code == 503
+RAW = b'{"orderId": "SH-none", "status": "DONE"}'  # 서명을 통과하면 404
 
 
-def test_webhook_signature_checked_before_payload(client, deal):
-    unknown = {"orderId": "SH-none", "status": "DONE"}
-    assert _webhook(client, unknown, secret="wrong").status_code == 401
-    assert _webhook(client, unknown, signature="한글".encode()).status_code == 401
-    with patch.object(settings, "TOSS_WEBHOOK_SECRET", SECRET):
-        assert client.post(f"{PAY}/webhook/toss", content=b"not json").status_code == 401  # 헤더 누락
-    assert _webhook(client, unknown).status_code == 404
+@pytest.mark.parametrize("secret", [None, ""])
+def test_webhook_fails_closed_without_secret(client, secret):
+    sent_at = _sent_at()
+    with patch.object(settings, "TOSS_WEBHOOK_SECRET", secret):
+        res = client.post(f"{PAY}/webhook/toss", content=RAW, headers={
+            "tosspayments-webhook-signature": _sign(RAW, sent_at, secret=""),
+            "tosspayments-webhook-transmission-time": sent_at,
+        })
+    assert res.status_code == 503
+
+
+def test_webhook_signature_known_vector():
+    """테스트 헬퍼와 구현이 같은 실수를 하지 않게 openssl로 따로 만든 값과 맞춘다."""
+    sent_at = "2026-12-30T15:00:00+09:00"
+    signature = "v1:rJ2atj3RtCofdsvzk54xU6whwAwrmBuiKcf3wKrAmYw="
+    with patch("app.services.pg_provider.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2026, 12, 30, 6, 0, tzinfo=timezone.utc)
+        assert pg_provider.verify_webhook(b'{"a": 1}', signature, SECRET, sent_at)
+        assert not pg_provider.verify_webhook(b'{"a": 1}', signature, "", sent_at)
+
+
+def test_webhook_signature_key_rotation(client):
+    sent_at = _sent_at()
+    old, new = _sign(RAW, sent_at, secret="old-key"), _sign(RAW, sent_at)
+    for header in (new, f"{old},{new}", f"{new}, {old}", f"v1:%%%, {new}"):
+        assert _post_webhook(client, RAW, header, sent_at).status_code == 404, header
+    assert _post_webhook(client, RAW, f"{old},{old}", sent_at).status_code == 401
+
+
+def test_webhook_rejects_bad_signature(client):
+    sent_at = _sent_at()
+    good = _sign(RAW, sent_at)
+    hex_digest = hmac.new(SECRET.encode(), RAW, hashlib.sha256).hexdigest()
+    for header in (
+        None, "", "v1:", "v1:%%%", "v1:abc", "v1:한글".encode(), good.removeprefix("v1:"),
+        good.replace("v1:", "v2:"), good.replace("v1:", "v1:!"),  # 느슨한 base64 디코딩이면 통과한다
+        hex_digest, f"v1:{hex_digest}",
+    ):
+        assert _post_webhook(client, RAW, header, sent_at).status_code == 401, header
+
+
+def test_webhook_signature_covers_exact_raw_body(client):
+    sent_at = _sent_at()
+    compact = json.dumps(json.loads(RAW), separators=(",", ":")).encode()
+    assert compact != RAW
+    assert _post_webhook(client, compact, _sign(RAW, sent_at), sent_at).status_code == 401
+
+
+def test_webhook_rejects_replay_and_bad_transmission_time(client):
+    naive = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    for sent_at in ("", "not-a-time", naive, _sent_at(seconds=310), _sent_at(seconds=-310)):
+        assert _post_webhook(client, RAW, _sign(RAW, sent_at), sent_at).status_code == 401, sent_at
+    now = _sent_at()
+    assert _post_webhook(client, RAW, _sign(RAW, now)).status_code == 401  # 헤더 누락
+    assert _post_webhook(client, RAW, _sign(RAW, _sent_at(minutes=10)), now).status_code == 401  # 시각만 바꿔 재전송
+    kst = datetime.now(timezone(timedelta(hours=9))).isoformat()
+    for sent_at in (_sent_at(seconds=280), _sent_at(seconds=-280), now.replace("+00:00", "Z"), kst):
+        assert _post_webhook(client, RAW, _sign(RAW, sent_at), sent_at).status_code == 404, sent_at
+
+
+def test_webhook_signature_checked_before_payload(client):
+    assert _post_webhook(client, b"not json").status_code == 401
+    sent_at = _sent_at()
+    assert _post_webhook(client, b"not json", _sign(b"not json", sent_at), sent_at).status_code == 400
     assert _webhook(client, ["x"]).status_code == 400
     assert _webhook(client, {"status": "DONE"}).status_code == 400
 

@@ -86,13 +86,14 @@ async def _raw_body(request: Request) -> bytes:
 @router.post("/webhook/toss", summary="Toss Payments webhook (HMAC-SHA256 signed)")
 def toss_webhook(
     raw: bytes = Depends(_raw_body),
-    signature: str = Header("", alias="TossPayments-Webhook-Signature"),
+    signature: str = Header("", alias="tosspayments-webhook-signature"),
+    transmission_time: str = Header("", alias="tosspayments-webhook-transmission-time"),
     db: Session = Depends(deps.get_db),
 ) -> Any:
     # 순서 고정: 설정(503) → 서명(401) → 페이로드 조회
     if not settings.TOSS_WEBHOOK_SECRET:
         raise HTTPException(status_code=503, detail="Webhook is not configured")
-    if not pg_provider.verify_webhook(raw, signature, settings.TOSS_WEBHOOK_SECRET):
+    if not pg_provider.verify_webhook(raw, signature, settings.TOSS_WEBHOOK_SECRET, transmission_time):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
     try:
         payload = json.loads(raw)
