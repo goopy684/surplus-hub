@@ -13,5 +13,6 @@ export * from "./transaction";
 export * from "./review";
 export * from "./event";
 export * from "./admin";
+export * from "./payment";
 
 export { hasAuthToken } from "./client";

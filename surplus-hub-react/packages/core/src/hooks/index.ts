@@ -11,4 +11,5 @@ export * from "./useAiSearch";
 export * from "./useTriage";
 export * from "./useWanted";
 export * from "./useAdmin";
+export * from "./useSettlements";
 export * from "./useNotifications";

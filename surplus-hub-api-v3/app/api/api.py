@@ -4,7 +4,7 @@ from app.api.endpoints import (
     auth, users, materials, chats, community, upload, categories,
     notifications, reviews, transactions, events, admin_api, ai_assist,
     admin_roles, reports, admin_users, admin_moderation, admin_dashboard,
-    admin_notifications, triage, wanted,
+    admin_notifications, triage, wanted, payments, admin_settlements,
 )
 
 api_router = APIRouter()
@@ -29,3 +29,5 @@ api_router.include_router(admin_notifications.router, prefix="/admin/notificatio
 api_router.include_router(ai_assist.router, prefix="/ai", tags=["ai"])
 api_router.include_router(triage.router, prefix="/ai/triage", tags=["ai-triage"])
 api_router.include_router(wanted.router, prefix="/wanted", tags=["wanted"])
+api_router.include_router(payments.router, prefix="/payments", tags=["payments"])
+api_router.include_router(admin_settlements.router, prefix="/admin", tags=["admin-settlements"])
