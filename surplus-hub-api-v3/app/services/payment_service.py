@@ -26,7 +26,7 @@ from app.core.permissions import check_permission
 from app.crud.crud_transaction import crud_transaction
 from app.models import payment as m
 from app.models.admin import AdminAuditLog
-from app.models.payment import CommissionSetting, Payment, SellerPayoutAccount, Settlement, TaxInvoice
+from app.models.payment import CommissionSetting, Payment, SellerPayoutAccount, Settlement
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.services.business_registry import BusinessLookupError, verify_business_number
@@ -36,7 +36,6 @@ from app.services.payout_provider import (
 from app.services.pg_provider import (
     DONE, WAITING_FOR_DEPOSIT, PGApproval, PGProviderError, RefundAccount, parse_approval, pg_provider,
 )
-from app.services.tax_invoice_provider import TaxInvoiceProviderError, get_tax_invoice_provider
 from app.services.toss_payouts import payout_result
 
 logger = logging.getLogger(__name__)
@@ -833,67 +832,3 @@ def _handle_seller_event(db: Session, seller: Any) -> None:
         title, body = _SELLER_NOTICES[status]
         notify(db, user_id=user_id, type="TRANSACTION", title=title, body=body,
                reference_type="settlement", reference_id=user_id)
-
-
-# ─── 세금계산서 ──────────────────────────────────────────────────────────────
-
-def _has_issued_invoice(db: Session, issuer_type: str, target) -> bool:
-    return db.query(TaxInvoice.id).filter(
-        TaxInvoice.status == m.ISSUED, TaxInvoice.issuer_type == issuer_type, target,
-    ).first() is not None
-
-
-def issue_tax_invoice(db: Session, admin: User, ip: Optional[str], issuer_type: str,
-                      settlement_id: Optional[int], payment_id: Optional[int]) -> TaxInvoice:
-    if issuer_type == m.PLATFORM_COMMISSION:
-        if settlement_id is None or payment_id is not None:
-            raise HTTPException(status_code=400, detail="플랫폼 수수료 계산서는 settlementId만 지정해야 합니다")
-        settlement = _lock_or_404(db, Settlement, Settlement.id == settlement_id)
-        if settlement.status != m.COMPLETED:
-            raise HTTPException(status_code=409, detail="지급 완료된 정산만 발행할 수 있습니다")
-        issuer_id, recipient_id, total = None, settlement.seller_id, settlement.commission_amount
-        duplicate = TaxInvoice.settlement_id == settlement.id
-    else:
-        if payment_id is None or settlement_id is not None:
-            raise HTTPException(status_code=400, detail="판매자 계산서는 paymentId만 지정해야 합니다")
-        payment = _lock_or_404(db, Payment, Payment.id == payment_id)
-        if payment.status != m.SETTLED:
-            raise HTTPException(status_code=409, detail="정산 완료된 결제만 발행할 수 있습니다")
-        settlement_id = payment.settlement_id
-        issuer_id, recipient_id, total = payment.seller_id, payment.buyer_id, payment.amount
-        duplicate = TaxInvoice.payment_id == payment.id
-
-    if total <= 0:
-        raise HTTPException(status_code=400, detail="0원 세금계산서는 발행할 수 없습니다")
-    if _has_issued_invoice(db, issuer_type, duplicate):
-        raise HTTPException(status_code=409, detail="이미 발행된 세금계산서가 있습니다")
-
-    supply = round_half_up(Decimal(total) / Decimal("1.1"))
-    issued_at = _now()
-    try:
-        provider = get_tax_invoice_provider()
-        confirm_num = provider.issue(
-            issued_at=issued_at.astimezone(KST), supply_amount=supply,
-            vat_amount=total - supply, total_amount=total,
-        )
-    except TaxInvoiceProviderError as e:
-        db.rollback()
-        raise HTTPException(status_code=502, detail=str(e))
-
-    invoice = TaxInvoice(
-        settlement_id=settlement_id, payment_id=payment_id, issuer_type=issuer_type,
-        issuer_user_id=issuer_id, recipient_user_id=recipient_id, supply_amount=supply,
-        vat_amount=total - supply, total_amount=total, nts_confirm_num=confirm_num,
-        provider=provider.name, status=m.ISSUED, issued_at=issued_at,
-    )
-    db.add(invoice)
-    try:
-        db.flush()
-    except IntegrityError:  # 동시 요청: uq_tax_invoices_issued_*
-        db.rollback()
-        raise HTTPException(status_code=409, detail="이미 발행된 세금계산서가 있습니다")
-    _audit(db, admin, ip, "ISSUE_TAX_INVOICE", "tax_invoice", invoice.id,
-           {"issuerType": issuer_type, "settlementId": settlement_id, "paymentId": payment_id,
-            "totalAmount": total, "ntsConfirmNum": confirm_num})
-    db.commit()
-    return invoice

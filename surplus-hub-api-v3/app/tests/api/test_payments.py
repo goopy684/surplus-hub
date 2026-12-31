@@ -25,6 +25,7 @@ from app.models.transaction import Transaction
 from app.models.user import User
 from app.services import payment_service as svc
 from app.services.pg_provider import PGApproval, PGProviderError, TossPaymentsProvider, pg_provider
+from app.services import tax_invoice_service as tax
 from app.services.tax_invoice_provider import SandboxTaxInvoiceProvider, TaxInvoiceProviderError
 
 PAY = "/api/v1/payments"
@@ -170,6 +171,12 @@ def _settle(client, admin_headers, deal_) -> int:
     assert register_account(client, deal_.seller_h).status_code == 200
     assert client.post(f"{ADMIN}/settlements/aggregate", headers=admin_headers).status_code == 200
     return deal_.row.settlement_id
+
+
+BUSINESS = {
+    "businessType": "INDIVIDUAL_BUSINESS", "businessNumber": "120-88-00767",
+    "companyName": "반월철강", "representativeName": "김판매", "businessAddress": "경기 안산시 단원구 1",
+}
 
 
 def register_account(client, headers, **over):
@@ -783,10 +790,16 @@ def test_platform_invoice(client, db, deal, admin_headers, moderator_headers):
     assert _issue(client, admin_headers, **body).status_code == 409  # 지급 전
     _process(client, admin_headers, sid)
     assert _issue(client, moderator_headers, **body).status_code == 403
+    assert _issue(client, admin_headers, **body).status_code == 409  # 개인 판매자
+    register_account(client, d.seller_h, **BUSINESS)
+
+    def settlement():
+        return client.get(f"{ADMIN}/settlements/{sid}", headers=moderator_headers).json()["data"]
 
     with patch.object(SandboxTaxInvoiceProvider, "issue", side_effect=TaxInvoiceProviderError("장애")):
-        assert _issue(client, admin_headers, **body).status_code == 502
-    assert db.query(TaxInvoice).filter_by(settlement_id=sid).count() == 0
+        failed = _issue(client, admin_headers, **body).json()["data"]
+    assert (failed["status"], failed["providerMessage"], failed["ntsConfirmNum"]) == ("FAILED", "장애", None)
+    assert (settlement()["platformInvoiceStatus"], settlement()["platformInvoiceNum"]) == ("FAILED", None)
 
     data = _issue(client, admin_headers, **body).json()["data"]
     assert (data["totalAmount"], data["supplyAmount"], data["vatAmount"]) == (350, 318, 32)
@@ -795,14 +808,17 @@ def test_platform_invoice(client, db, deal, admin_headers, moderator_headers):
     assert _audits(db, "ISSUE_TAX_INVOICE", data["id"]) == 1
 
     assert _issue(client, admin_headers, **body).status_code == 409
-    with patch.object(svc, "_has_issued_invoice", return_value=False):  # 동시 발행 → 유니크 인덱스
+    with patch.object(tax, "_has_active_invoice", return_value=False):  # 동시 발행 → 유니크 인덱스
         assert _issue(client, admin_headers, **body).status_code == 409
-    assert db.query(TaxInvoice).filter_by(settlement_id=sid).count() == 1
+    assert db.query(TaxInvoice).filter_by(settlement_id=sid, status="ISSUED").count() == 1
 
     listed = client.get(f"{ADMIN}/tax-invoices", headers=moderator_headers).json()["data"]["items"]
     assert data["id"] in [i["id"] for i in listed]
-    detail = client.get(f"{ADMIN}/settlements/{sid}", headers=moderator_headers).json()["data"]
-    assert detail["platformInvoiceNum"] == data["ntsConfirmNum"]
+    detail = settlement()
+    assert (detail["platformInvoiceStatus"], detail["platformInvoiceNum"]) == ("ISSUED", data["ntsConfirmNum"])
+    assert detail["sellerBusinessType"] == "INDIVIDUAL_BUSINESS"
+    mine = client.get(f"{PAY}/tax-invoices/mine", headers=d.seller_h).json()["data"]
+    assert [i["id"] for i in mine] == [data["id"]]  # 실패한 요청은 판매자에게 보이지 않는다
 
 
 def test_seller_direct_invoices_for_two_buyers(client, db, deal, admin_headers):
@@ -819,10 +835,11 @@ def test_seller_direct_invoices_for_two_buyers(client, db, deal, admin_headers):
         assert (data["totalAmount"], data["supplyAmount"], data["vatAmount"]) == amounts
         assert (data["issuerUserId"], data["recipientUserId"]) == (d.seller.id, d.buyer.id)
         assert data["settlementId"] == sid
+    register_account(client, a.seller_h, **BUSINESS)
     assert _issue(client, admin_headers, issuerType="PLATFORM_COMMISSION", settlementId=sid).status_code == 200
 
     assert _issue(client, admin_headers, **body).status_code == 409
-    with patch.object(svc, "_has_issued_invoice", return_value=False):
+    with patch.object(tax, "_has_active_invoice", return_value=False):
         assert _issue(client, admin_headers, **body).status_code == 409
     assert db.query(TaxInvoice).filter_by(payment_id=a.id).count() == 1
 

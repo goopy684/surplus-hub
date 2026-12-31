@@ -47,16 +47,18 @@ SELLER_STATUSES = (
 )
 SELLER_PAYABLE = (SELLER_PARTIALLY_APPROVED, SELLER_APPROVED)
 
-# 세금계산서
+# 세금계산서. ISSUING → ISSUED | FAILED, FAILED는 새 행으로 다시 발행한다
+ISSUING = "ISSUING"  # 발행을 요청했고 국세청 승인번호를 기다린다
 ISSUED = "ISSUED"
+INVOICE_ACTIVE = (ISSUING, ISSUED)  # uq_tax_invoices_issued_* 조건과 같아야 한다
 PLATFORM_COMMISSION = "PLATFORM_COMMISSION"  # 플랫폼→판매자, 정산 단위 수수료
 SELLER_DIRECT = "SELLER_DIRECT"  # 판매자→구매자, 결제 단위 거래대금
 
 _ACTIVE_PAYMENT = text(
     "status IN ('PENDING', 'WAITING_DEPOSIT', 'ESCROW_HELD', 'DELIVERED', 'CONFIRMED', 'DISPUTED', 'SETTLED')"
 )
-_ISSUED_PLATFORM = text("status = 'ISSUED' AND issuer_type = 'PLATFORM_COMMISSION'")
-_ISSUED_SELLER = text("status = 'ISSUED' AND issuer_type = 'SELLER_DIRECT'")
+_ISSUED_PLATFORM = text("status IN ('ISSUING', 'ISSUED') AND issuer_type = 'PLATFORM_COMMISSION'")
+_ISSUED_SELLER = text("status IN ('ISSUING', 'ISSUED') AND issuer_type = 'SELLER_DIRECT'")
 
 
 class SellerPayoutAccount(Base):
@@ -204,8 +206,12 @@ class TaxInvoice(Base):
     supply_amount = Column(BigInteger, nullable=False)
     vat_amount = Column(BigInteger, nullable=False)
     total_amount = Column(BigInteger, nullable=False)
-    nts_confirm_num = Column(String(32), nullable=False, unique=True)
+    supply_date = Column(Date, nullable=True)  # 작성일자
+    nts_confirm_num = Column(String(32), nullable=True, unique=True)  # 발행이 끝나면 채운다
     provider = Column(String(30), nullable=False, default="sandbox")
+    provider_ref = Column(String(64), nullable=True, unique=True)  # 우리가 붙인 요청 번호
+    provider_key = Column(String(200), nullable=True, index=True)  # 발행 서비스가 준 식별 키
+    provider_message = Column(String(300), nullable=True)  # 실패 이유나 처리 상태
     status = Column(String(20), nullable=False, default=ISSUED, index=True)
-    issued_at = Column(DateTime(timezone=True), nullable=False)
+    issued_at = Column(DateTime(timezone=True), nullable=False)  # 발행 중이면 요청한 시각
     created_at = Column(DateTime(timezone=True), server_default=func.now())

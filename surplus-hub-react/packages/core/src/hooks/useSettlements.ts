@@ -10,6 +10,7 @@ import {
   issueTaxInvoice,
   processSettlement,
   syncSettlement,
+  syncTaxInvoice,
   resolvePaymentDispute,
   updateCommissionSettings,
 } from "../api";
@@ -82,6 +83,8 @@ export const useUpdateCommissionSettings = () =>
 
 export const useIssueTaxInvoice = () =>
   useSettlementMutation<TaxInvoice, TaxInvoiceIssueInput>((body) => issueTaxInvoice(body));
+
+export const useSyncTaxInvoice = () => useSettlementMutation<TaxInvoice, number>((id) => syncTaxInvoice(id));
 
 export const useResolvePaymentDispute = () =>
   useSettlementMutation<Payment, { id: number; resolution: DisputeResolution; note?: string }>((body) =>

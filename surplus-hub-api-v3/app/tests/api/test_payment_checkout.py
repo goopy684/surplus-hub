@@ -20,7 +20,7 @@ from app.services.pg_provider import (
     PGApproval, PGProviderError, RefundAccount, TossPaymentsProvider, VirtualAccount, parse_approval, pg_provider,
 )
 from app.tests.api.test_payments import (  # noqa: F401  (fixture 재사용)
-    ADMIN, PAY, Deal, _clean_tables, _process, _Response, _settle, _webhook, deal, register_account,
+    ADMIN, BUSINESS, PAY, Deal, _clean_tables, _process, _Response, _settle, _webhook, deal, register_account,
 )
 
 VBANK = "sandbox-vbank-1"
@@ -358,12 +358,6 @@ def test_auto_confirm_loop_survives_errors_and_stops():
 
 
 # ─── 정산 계좌 ───────────────────────────────────────────────────────────────
-
-BUSINESS = {
-    "businessType": "INDIVIDUAL_BUSINESS", "businessNumber": "120-88-00767",
-    "companyName": "반월철강", "representativeName": "김판매", "businessAddress": "경기 안산시 단원구 1",
-}
-
 
 def test_payout_account_is_masked_and_encrypted(client, db, deal):
     d = deal(registered=False)

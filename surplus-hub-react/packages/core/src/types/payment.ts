@@ -114,6 +114,8 @@ export type DisputeResolution = "REFUNDED" | "CONFIRMED";
 
 export type SettlementStatus = "PENDING" | "PAYING" | "COMPLETED" | "FAILED";
 export type TaxInvoiceMode = "PLATFORM_COMMISSION" | "SELLER_DIRECT";
+/** ISSUING은 국세청 승인번호를 기다리는 상태다 */
+export type TaxInvoiceStatus = "ISSUING" | "ISSUED" | "FAILED";
 
 export interface Settlement {
   id: number;
@@ -135,6 +137,10 @@ export interface Settlement {
   processedBy?: number | null;
   processedAt?: string | null;
   createdAt?: string | null;
+  /** 개인 판매자에게는 수수료 세금계산서를 발행하지 않는다 */
+  sellerBusinessType?: SellerBusinessType | null;
+  /** 가장 최근 플랫폼 수수료 세금계산서 요청의 상태 */
+  platformInvoiceStatus?: TaxInvoiceStatus | null;
   /** 이미 발행된 플랫폼 수수료 세금계산서의 국세청 승인번호 */
   platformInvoiceNum?: string | null;
 }
@@ -180,9 +186,14 @@ export interface TaxInvoice {
   supplyAmount: number;
   vatAmount: number;
   totalAmount: number;
-  ntsConfirmNum: string;
+  /** 작성일자 */
+  supplyDate?: string | null;
+  /** 발행이 끝나야 있다 */
+  ntsConfirmNum: string | null;
   provider: string;
-  status: string;
+  /** 실패 이유나 처리 상태 */
+  providerMessage?: string | null;
+  status: TaxInvoiceStatus;
   issuedAt: string;
 }
 

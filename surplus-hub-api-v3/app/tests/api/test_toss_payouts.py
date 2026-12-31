@@ -16,9 +16,8 @@ from app.services import auto_confirm, business_registry
 from app.services import payment_service as svc
 from app.services.payout_provider import PayoutProviderError, PayoutResultUnknown, get_payout_provider
 from app.services.toss_payouts import decrypt_jwe, encrypt_jwe, payout_schedule
-from app.tests.api.test_payment_checkout import BUSINESS
 from app.tests.api.test_payments import (  # noqa: F401  (fixture 재사용)
-    ADMIN, PAY, SECRET, _clean_tables, _process, _settle, _webhook, deal, register_account,
+    ADMIN, BUSINESS, PAY, _clean_tables, _process, _settle, _webhook, deal, register_account,
 )
 
 KEY = "ab" * 32

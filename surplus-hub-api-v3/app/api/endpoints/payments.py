@@ -8,14 +8,14 @@ from sqlalchemy.orm import Session, joinedload
 from app.api import deps
 from app.core.banks import bank_name
 from app.core.config import settings
-from app.models.payment import Payment, SellerPayoutAccount, TaxInvoice
+from app.models.payment import ISSUED, Payment, SellerPayoutAccount, TaxInvoice
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.payment import (
     PaymentCancel, PaymentConfigOut, PaymentConfirm, PaymentDeliver, PaymentDispute, PaymentPrepare,
     PayoutAccountOut, PayoutAccountUpdate, RefundAccountUpdate, SellerInfoOut, TaxInvoiceOut, payment_out,
 )
-from app.services import payment_service
+from app.services import bolta, payment_service, tax_invoice_service
 from app.services.pg_provider import pg_provider
 
 router = APIRouter()
@@ -84,6 +84,16 @@ async def _raw_body(request: Request) -> bytes:
     return await request.body()
 
 
+def _webhook_payload(raw: bytes) -> dict:
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload")
+    return payload
+
+
 @router.post("/webhook/toss", summary="Toss Payments webhook (HMAC-SHA256 signed)")
 def toss_webhook(
     raw: bytes = Depends(_raw_body),
@@ -96,14 +106,24 @@ def toss_webhook(
         raise HTTPException(status_code=503, detail="Webhook is not configured")
     if not pg_provider.verify_webhook(raw, signature, settings.TOSS_WEBHOOK_SECRET, transmission_time):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        payload = None
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Invalid webhook payload")
-    payment = payment_service.handle_toss_webhook(db, payload)
+    payment = payment_service.handle_toss_webhook(db, _webhook_payload(raw))
     return {"status": "success", "data": {"paymentStatus": payment.status if payment else None}}
+
+
+@router.post("/webhook/bolta", summary="Bolta tax invoice webhook (Standard Webhooks signed)")
+def bolta_webhook(
+    raw: bytes = Depends(_raw_body),
+    event_id: str = Header("", alias="webhook-id"),
+    timestamp: str = Header("", alias="webhook-timestamp"),
+    signature: str = Header("", alias="webhook-signature"),
+    db: Session = Depends(deps.get_db),
+) -> Any:
+    if not settings.BOLTA_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="Webhook is not configured")
+    if not bolta.verify_webhook(raw, event_id, timestamp, signature, settings.BOLTA_WEBHOOK_SECRET):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    invoice = tax_invoice_service.handle_bolta_webhook(db, _webhook_payload(raw))
+    return {"status": "success", "data": {"invoiceStatus": invoice.status if invoice else None}}
 
 
 # 정적 경로는 /{payment_id}보다 먼저 선언해야 한다
@@ -194,7 +214,7 @@ def list_my_tax_invoices(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_active_user),
 ) -> Any:
-    query = db.query(TaxInvoice).filter(or_(
+    query = db.query(TaxInvoice).filter(TaxInvoice.status == ISSUED, or_(
         TaxInvoice.issuer_user_id == current_user.id, TaxInvoice.recipient_user_id == current_user.id,
     ))
     return _page(query, TaxInvoice.id.desc(), TaxInvoiceOut.model_validate, page, limit)

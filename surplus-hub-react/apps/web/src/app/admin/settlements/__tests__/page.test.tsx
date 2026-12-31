@@ -13,6 +13,7 @@ jest.mock('@repo/core', () => ({
   useAutoConfirmPayments: jest.fn(),
   useProcessSettlement: jest.fn(),
   useSyncSettlement: jest.fn(),
+  useSyncTaxInvoice: jest.fn(),
   useIssueTaxInvoice: jest.fn(),
   usePaymentDisputes: jest.fn(),
   useResolvePaymentDispute: jest.fn(),
@@ -22,7 +23,7 @@ jest.mock('../../../../contexts/AuthContext', () => ({ useAuth: jest.fn() }))
 
 const MUTATIONS = [
   'useAggregateSettlements', 'useAutoConfirmPayments', 'useProcessSettlement', 'useIssueTaxInvoice',
-  'useUpdateCommissionSettings', 'useResolvePaymentDispute', 'useSyncSettlement',
+  'useUpdateCommissionSettings', 'useResolvePaymentDispute', 'useSyncSettlement', 'useSyncTaxInvoice',
 ] as const
 type Mutation = (typeof MUTATIONS)[number]
 type Query = 'useSettlements' | 'useSettlementSummary' | 'useCommissionSettings' | 'useTaxInvoices' | 'usePaymentDisputes'
@@ -178,6 +179,44 @@ describe('Admin Settlements — 동작', () => {
     expect(screen.getByRole('status')).toHaveTextContent('정산 #6 지급을 완료했습니다')
     act(() => onError({ response: { data: { detail: '토스 응답이 없습니다' } } }))
     expect(screen.getByRole('alert')).toHaveTextContent('토스 응답이 없습니다')
+  })
+
+  it('explains invoices that are waiting, failed or not needed', () => {
+    const done = { status: 'COMPLETED', sellerBusinessType: 'CORPORATE' }
+    mocked.useSettlements.mockReturnValue(query({
+      items: [
+        settlement({ ...done, id: 1, platformInvoiceStatus: 'ISSUING' }),
+        settlement({ ...done, id: 2, platformInvoiceStatus: 'FAILED' }),
+        settlement({ ...done, id: 3, sellerBusinessType: 'INDIVIDUAL' }),
+      ],
+      total: 3,
+    }))
+    const invoice = { issuerType: 'PLATFORM_COMMISSION', provider: 'bolta', ntsConfirmNum: null, supplyAmount: 1, vatAmount: 0, totalAmount: 1 }
+    mocked.useTaxInvoices.mockReturnValue(query({
+      items: [
+        { ...invoice, id: 8, settlementId: 1, status: 'ISSUING', providerMessage: '처리 중' },
+        { ...invoice, id: 9, settlementId: 2, status: 'FAILED', providerMessage: '폐업한 사업자입니다.' },
+      ],
+      total: 2,
+    }))
+    render(<AdminSettlementsPage />)
+    expect(screen.getByText('계산서 발행 중')).toBeInTheDocument()
+    expect(screen.getByText('개인 판매자 (계산서 없음)')).toBeInTheDocument()
+    expect(screen.getByText('폐업한 사업자입니다.')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '세금계산서 다시 발행' }))
+    act(() => mutate.useIssueTaxInvoice.mock.calls[0]?.[1].onSuccess({ status: 'ISSUING' }))
+    expect(screen.getByRole('status')).toHaveTextContent('세금계산서 발행을 요청했습니다')
+
+    fireEvent.click(screen.getByRole('button', { name: '발행 결과 확인' }))
+    const [id, { onSuccess }] = mutate.useSyncTaxInvoice.mock.calls[0]!
+    expect(id).toBe(8)
+    act(() => onSuccess({ status: 'ISSUING' }))
+    expect(screen.getByRole('status')).toHaveTextContent('세금계산서 아직 발행 중입니다')
+    act(() => onSuccess({ status: 'FAILED', providerMessage: '인증서 만료' }))
+    expect(screen.getByRole('status')).toHaveTextContent('세금계산서를 발행하지 못했습니다. 인증서 만료')
+    act(() => onSuccess({ status: 'ISSUED', ntsConfirmNum: '2026' }))
+    expect(screen.getByRole('status')).toHaveTextContent('승인번호 2026')
   })
 
   it('resolves disputes and blocks a refund without a refund account', () => {
