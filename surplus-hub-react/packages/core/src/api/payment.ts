@@ -78,6 +78,12 @@ export const issueTaxInvoice = async (body: TaxInvoiceIssueInput): Promise<TaxIn
   return unwrapApiData<TaxInvoice>(response.data);
 };
 
+/** 발행 중인 세금계산서의 결과를 발행 서비스에 다시 확인한다 */
+export const syncTaxInvoice = async (id: number): Promise<TaxInvoice> => {
+  const response = await apiClient.post(`/api/v1/admin/tax-invoices/${id}/sync`);
+  return unwrapApiData<TaxInvoice>(response.data);
+};
+
 // ─── 구매자·판매자 결제 ──────────────────────────────────────────────────────
 
 const PAYMENTS = "/api/v1/payments";

@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import type {
-  CommissionSettings, CommissionSettingsUpdate, DisputeResolution, Payment, Settlement, SettlementStatus, TaxInvoiceMode,
+  CommissionSettings, CommissionSettingsUpdate, DisputeResolution, Payment, Settlement, SettlementStatus, TaxInvoice,
+  TaxInvoiceMode,
 } from "@repo/core";
 import {
   useAggregateSettlements,
@@ -15,6 +16,7 @@ import {
   useSettlements,
   useSettlementSummary,
   useSyncSettlement,
+  useSyncTaxInvoice,
   useTaxInvoices,
   useUpdateCommissionSettings,
 } from "@repo/core";
@@ -154,6 +156,13 @@ const payoutMessage = (waiting: string) => (data: Settlement) => {
   return `정산 #${data.id} ${result}`;
 };
 
+const invoiceMessage = (waiting: string) => (data: TaxInvoice) =>
+  data.status === "ISSUED"
+    ? `세금계산서를 발행했습니다. 승인번호 ${data.ntsConfirmNum}`
+    : data.status === "FAILED"
+      ? `세금계산서를 발행하지 못했습니다. ${data.providerMessage ?? ""}`.trim()
+      : `세금계산서 ${waiting}`;
+
 export default function AdminSettlementsPage() {
   const { user } = useAuth();
   const canEdit = !!user?.isSuperuser || ["SUPER_ADMIN", "ADMIN"].includes(user?.adminRole ?? "");
@@ -173,10 +182,12 @@ export default function AdminSettlementsPage() {
   const payout = useProcessSettlement();
   const sync = useSyncSettlement();
   const issue = useIssueTaxInvoice();
+  const syncInvoice = useSyncTaxInvoice();
   const resolve = useResolvePaymentDispute();
   const updateCommission = useUpdateCommissionSettings();
   const busy =
-    aggregate.isPending || autoConfirm.isPending || payout.isPending || sync.isPending || issue.isPending || resolve.isPending;
+    aggregate.isPending || autoConfirm.isPending || payout.isPending || sync.isPending || issue.isPending ||
+    syncInvoice.isPending || resolve.isPending;
 
   const notify = <T,>(success: (data: T) => string, failure: string) => ({
     onSuccess: (data: T) => setMessage({ ok: true, text: success(data) }),
@@ -234,9 +245,15 @@ export default function AdminSettlementsPage() {
     if (!window.confirm(`정산 #${item.id}의 수수료 ${won(item.commissionAmount)}에 대해 세금계산서를 발행합니다. 계속하시겠습니까?`)) return;
     issue.mutate(
       { issuerType: "PLATFORM_COMMISSION", settlementId: item.id },
-      notify((data) => `세금계산서를 발행했습니다. 승인번호 ${data.ntsConfirmNum}`, "세금계산서를 발행하지 못했습니다.")
+      notify(invoiceMessage("발행을 요청했습니다. 승인번호가 나오면 상태가 바뀝니다."), "세금계산서를 발행하지 못했습니다.")
     );
   };
+
+  const handleSyncInvoice = (invoice: TaxInvoice) =>
+    syncInvoice.mutate(
+      invoice.id,
+      notify(invoiceMessage("아직 발행 중입니다."), "세금계산서 발행 결과를 확인하지 못했습니다.")
+    );
 
   const s = summary.data;
   const cards = s && [
@@ -427,12 +444,16 @@ export default function AdminSettlementsPage() {
                         </button>
                       ) : item.platformInvoiceNum ? (
                         <span className="text-muted-foreground">계산서 발행됨</span>
-                      ) : item.commissionAmount > 0 ? (
-                        <button type="button" onClick={() => handleIssue(item)} disabled={!canEdit || busy} className={SMALL_BUTTON}>
-                          세금계산서 발행
-                        </button>
-                      ) : (
+                      ) : item.platformInvoiceStatus === "ISSUING" ? (
+                        <span className="text-muted-foreground">계산서 발행 중</span>
+                      ) : item.commissionAmount === 0 ? (
                         <span className="text-muted-foreground">수수료 없음</span>
+                      ) : item.sellerBusinessType === "INDIVIDUAL" ? (
+                        <span className="text-muted-foreground">개인 판매자 (계산서 없음)</span>
+                      ) : (
+                        <button type="button" onClick={() => handleIssue(item)} disabled={!canEdit || busy} className={SMALL_BUTTON}>
+                          {item.platformInvoiceStatus === "FAILED" ? "세금계산서 다시 발행" : "세금계산서 발행"}
+                        </button>
                       )}
                     </td>
                   </tr>
@@ -487,12 +508,24 @@ export default function AdminSettlementsPage() {
             (invoices.data?.items ?? []).map((invoice) => (
               <div key={invoice.id} className="flex flex-wrap items-start justify-between gap-3 rounded-field bg-field px-3 py-2.5 text-xs">
                 <div>
-                  <p className="font-medium tabular text-foreground">{invoice.ntsConfirmNum}</p>
+                  <p className="font-medium tabular text-foreground">
+                    {invoice.ntsConfirmNum ?? (invoice.status === "FAILED" ? "발행 실패" : "발행 중")}
+                  </p>
                   <p className="mt-0.5 text-muted-foreground">
                     {INVOICE_MODES[invoice.issuerType]} ·{" "}
                     {invoice.paymentId ? `결제 #${invoice.paymentId}` : `정산 #${invoice.settlementId}`}
                     {invoice.provider === "sandbox" && " · 테스트 발행(국세청 미전송)"}
                   </p>
+                  {invoice.status !== "ISSUED" && invoice.providerMessage && (
+                    <p className={`mt-0.5 ${invoice.status === "FAILED" ? "text-destructive" : "text-muted-foreground"}`}>
+                      {invoice.providerMessage}
+                    </p>
+                  )}
+                  {invoice.status === "ISSUING" && (
+                    <button type="button" onClick={() => handleSyncInvoice(invoice)} disabled={!canEdit || busy} className={`mt-2 ${SMALL_BUTTON}`}>
+                      발행 결과 확인
+                    </button>
+                  )}
                 </div>
                 <div className="text-right tabular">
                   <p className="font-bold text-foreground">{won(invoice.totalAmount)}</p>
