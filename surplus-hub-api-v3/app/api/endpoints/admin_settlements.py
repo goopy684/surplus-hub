@@ -191,6 +191,13 @@ def process_settlement(
     return _ok(_settlements_out(db, [settlement])[0])
 
 
+@router.post("/settlements/{settlement_id}/sync", summary="Refresh the payout result of a settlement (ADMIN+)")
+def sync_settlement(
+    settlement_id: int, db: Session = Depends(deps.get_db), current_user: User = Depends(operator),
+) -> Any:
+    return _ok(_settlements_out(db, [payment_service.sync_payout(db, settlement_id)])[0])
+
+
 # ─── 세금계산서 ──────────────────────────────────────────────────────────────
 
 @router.get("/tax-invoices", summary="List tax invoices (MODERATOR+)")

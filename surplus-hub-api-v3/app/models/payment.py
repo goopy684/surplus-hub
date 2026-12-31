@@ -37,6 +37,16 @@ INDIVIDUAL = "INDIVIDUAL"
 INDIVIDUAL_BUSINESS = "INDIVIDUAL_BUSINESS"
 CORPORATE = "CORPORATE"
 
+# 지급대행 판매자 심사 상태 (토스 Seller.status와 같은 값)
+SELLER_APPROVAL_REQUIRED = "APPROVAL_REQUIRED"  # 본인인증 전
+SELLER_PARTIALLY_APPROVED = "PARTIALLY_APPROVED"  # 1주일 1천만 원 미만까지 지급 가능
+SELLER_KYC_REQUIRED = "KYC_REQUIRED"  # 고객확인 전에는 지급 불가
+SELLER_APPROVED = "APPROVED"
+SELLER_STATUSES = (
+    SELLER_APPROVAL_REQUIRED, SELLER_PARTIALLY_APPROVED, SELLER_KYC_REQUIRED, SELLER_APPROVED,
+)
+SELLER_PAYABLE = (SELLER_PARTIALLY_APPROVED, SELLER_APPROVED)
+
 # 세금계산서
 ISSUED = "ISSUED"
 PLATFORM_COMMISSION = "PLATFORM_COMMISSION"  # 플랫폼→판매자, 정산 단위 수수료
@@ -68,6 +78,10 @@ class SellerPayoutAccount(Base):
     account_number_enc = Column(Text, nullable=False)
     account_last4 = Column(String(4), nullable=False)
     holder_name = Column(String(50), nullable=False)
+    # 지급대행에 등록한 판매자. provider_status가 비어 있으면 위 계좌를 아직 보내지 못한 것이라 지급하지 않는다
+    provider_seller_id = Column(String(64), nullable=True, unique=True)
+    provider_status = Column(String(30), nullable=True)
+    provider_error = Column(String(300), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
@@ -94,6 +108,7 @@ class Settlement(Base):
     bank_name = Column(String(50), nullable=True)
     account_number = Column(String(60), nullable=True)
     payout_ref = Column(String(50), nullable=True)  # 지급대행 refPayoutId. 시도마다 새로 만든다
+    payout_id = Column(String(64), nullable=True)  # 지급대행이 발급한 id. 요청 응답을 받지 못하면 비어 있다
     payout_requested_at = Column(DateTime(timezone=True), nullable=True)
     payout_failure_reason = Column(String(300), nullable=True)
     processed_by = Column(Integer, ForeignKey("users.id"), nullable=True)

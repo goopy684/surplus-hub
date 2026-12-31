@@ -18,7 +18,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.banks import bank_name
-from app.core.business_number import validate_korean_business_number
 from app.core.cache import invalidate_material_caches
 from app.core.config import settings
 from app.core.crypto import CryptoConfigError, decrypt_pii, encrypt_pii
@@ -30,15 +29,21 @@ from app.models.admin import AdminAuditLog
 from app.models.payment import CommissionSetting, Payment, SellerPayoutAccount, Settlement, TaxInvoice
 from app.models.transaction import Transaction
 from app.models.user import User
-from app.services.payout_provider import PayoutProviderError, PayoutRequest, get_payout_provider
+from app.services.business_registry import BusinessLookupError, verify_business_number
+from app.services.payout_provider import (
+    PayoutProviderError, PayoutRequest, PayoutResult, PayoutResultUnknown, SellerProfile, get_payout_provider,
+)
 from app.services.pg_provider import (
     DONE, WAITING_FOR_DEPOSIT, PGApproval, PGProviderError, RefundAccount, parse_approval, pg_provider,
 )
 from app.services.tax_invoice_provider import TaxInvoiceProviderError, get_tax_invoice_provider
+from app.services.toss_payouts import payout_result
 
 logger = logging.getLogger(__name__)
 
 KST = timezone(timedelta(hours=9))
+# 지급 요청의 응답을 받지 못했을 때, 이 시간이 지나도 지급대행에 없으면 접수되지 않은 것으로 본다
+PAYOUT_NOT_FOUND_AFTER = timedelta(minutes=30)
 
 
 # ─── 공통 ────────────────────────────────────────────────────────────────────
@@ -363,7 +368,8 @@ def handle_toss_webhook(db: Session, payload: dict) -> Optional[Payment]:
         _handle_payout_event(db, payload.get("entityBody"))
         return None
     if event_type == "seller.changed":
-        return None  # 셀러 심사 상태는 지급대행 연동 때 저장한다
+        _handle_seller_event(db, payload.get("entityBody"))
+        return None
 
     nested = payload.get("data")
     event: dict[str, Any] = nested if isinstance(nested, dict) else payload
@@ -556,29 +562,42 @@ def _seller_account(db: Session, seller_id: int) -> Optional[SellerPayoutAccount
     return db.query(SellerPayoutAccount).filter(SellerPayoutAccount.user_id == seller_id).first()
 
 
-def process_settlement(db: Session, admin: User, ip: Optional[str], settlement_id: int) -> Settlement:
-    """판매자에게 지급을 요청한다. 결과가 바로 오지 않으면 PAYING으로 남고 웹훅이 마무리한다."""
-    settlement = _lock_or_404(db, Settlement, Settlement.id == settlement_id)
+def _require_unpaid(settlement: Settlement) -> None:
     if settlement.status not in (m.PENDING, m.FAILED):
         raise HTTPException(status_code=409, detail="이미 지급했거나 지급 중인 정산입니다")
-    account = _seller_account(db, settlement.seller_id)
-    if account is None:
-        raise HTTPException(status_code=409, detail="판매자가 정산 계좌를 아직 등록하지 않았습니다")
-    for payment in db.execute(_locked(Payment, Payment.settlement_id == settlement.id)).scalars():
-        _require_status(payment, m.CONFIRMED)
+
+
+def process_settlement(db: Session, admin: User, ip: Optional[str], settlement_id: int) -> Settlement:
+    """판매자에게 지급을 요청한다. 결과가 바로 오지 않으면 PAYING으로 남고 웹훅이 마무리한다."""
+    settlement = db.get(Settlement, settlement_id)
+    if settlement is None:
+        raise HTTPException(status_code=404, detail="대상을 찾을 수 없습니다")
+    _require_unpaid(settlement)
     try:
         provider = get_payout_provider()
     except PayoutProviderError as e:
-        db.rollback()
         raise HTTPException(status_code=503, detail=str(e))
+    account = _seller_account(db, settlement.seller_id)
+    if account is None:
+        raise HTTPException(status_code=409, detail="판매자가 정산 계좌를 아직 등록하지 않았습니다")
+    if account.provider_status not in m.SELLER_PAYABLE:
+        # 등록하지 못했거나 심사 결과 웹훅을 놓쳤을 수 있다. 커밋하므로 정산을 잠그기 전에 끝낸다
+        _sync_seller(db, settlement.seller)
+
+    settlement = _lock_or_404(db, Settlement, Settlement.id == settlement_id)
+    _require_unpaid(settlement)
+    for payment in db.execute(_locked(Payment, Payment.settlement_id == settlement.id)).scalars():
+        _require_status(payment, m.CONFIRMED)
+    account = _lock_or_404(db, SellerPayoutAccount, SellerPayoutAccount.user_id == settlement.seller_id)
+    _require_payable(account)
 
     request = PayoutRequest(
-        ref=f"ST-{settlement.id}-{uuid.uuid4().hex[:12]}", amount=settlement.net_amount,
-        bank_code=account.bank_code, account_number=_decrypt(account.account_number_enc),
-        holder_name=account.holder_name,
+        ref=f"ST-{settlement.id}-{uuid.uuid4().hex[:12]}", seller_id=account.provider_seller_id,
+        amount=settlement.net_amount,
     )
     settlement.status = m.PAYING
     settlement.payout_ref = request.ref
+    settlement.payout_id = None
     settlement.payout_requested_at = _now()
     settlement.payout_failure_reason = None
     settlement.bank_name = bank_name(account.bank_code)
@@ -589,52 +608,82 @@ def process_settlement(db: Session, admin: User, ip: Optional[str], settlement_i
     # 요청 전에 커밋한다. 응답을 못 받고 죽어도 PAYING으로 남아 같은 돈을 두 번 보내지 않는다
     db.commit()
     try:
-        result, reason = provider.request(request), None
+        result = provider.request(request)
     except PayoutProviderError as e:
-        result, reason = m.FAILED, str(e)
-    if result != m.PAYING:
-        settlement = finish_payout(db, request.ref, result, reason) or settlement
-    return settlement
+        result = PayoutResult(m.FAILED, reason=str(e))
+    except PayoutResultUnknown as e:
+        # 접수됐을 수도 있다. 지급 중으로 두고 웹훅이나 sync_payout이 결과를 확인한다
+        logger.error("payout result unknown: ref=%s %s", request.ref, e)
+        return settlement
+    return apply_payout_result(db, request.ref, result) or settlement
 
 
-def finish_payout(db: Session, payout_ref: str, result: str, reason: Optional[str] = None) -> Optional[Settlement]:
+def apply_payout_result(db: Session, payout_ref: str, result: PayoutResult) -> Optional[Settlement]:
     """지급 결과를 반영한다. 지난 시도의 결과나 중복 이벤트는 무시한다."""
     settlement = db.execute(_locked(Settlement, Settlement.payout_ref == payout_ref)).scalar_one_or_none()
     if settlement is None or settlement.status != m.PAYING:
-        logger.warning("payout result ignored: ref=%s result=%s", payout_ref, result)
+        logger.warning("payout result ignored: ref=%s result=%s", payout_ref, result.status)
         db.rollback()
         return settlement
-    settlement.status = result
-    if result == m.COMPLETED:
+    settlement.payout_id = result.id or settlement.payout_id
+    settlement.status = result.status
+    if result.status == m.PAYING:
+        db.commit()
+        return settlement
+    if result.status == m.COMPLETED:
         now = _now()
         settlement.processed_at = now
         for payment in db.execute(_locked(Payment, Payment.settlement_id == settlement.id)).scalars():
             payment.status = m.SETTLED
             payment.settled_at = now
     else:
-        settlement.payout_failure_reason = (reason or "지급에 실패했습니다")[:300]
+        settlement.payout_failure_reason = (result.reason or "지급에 실패했습니다")[:300]
     db.commit()
-    if result == m.COMPLETED:
+    if result.status == m.COMPLETED:
         notify(db, user_id=settlement.seller_id, type="TRANSACTION", title="정산금을 보냈어요",
                body=f"{settlement.net_amount:,}원을 {settlement.bank_name} 계좌로 보냈습니다.",
                reference_type="settlement", reference_id=settlement.id)
     return settlement
 
 
-# 토스 Payout.status 중 돈이 나가지 않은 채 끝난 상태
-_PAYOUT_FAILED = {"FAILED", "CANCELED", "DELETED", "REJECTED", "APPROVAL_REJECTED", "APPROVAL_EXPIRED"}
-
-
 def _handle_payout_event(db: Session, payout: Any) -> None:
     if not isinstance(payout, dict) or not isinstance(payout.get("refPayoutId"), str):
         raise HTTPException(status_code=400, detail="refPayoutId가 필요합니다")
-    status = payout.get("status")
-    if status == m.COMPLETED:
-        finish_payout(db, payout["refPayoutId"], m.COMPLETED)
-    elif status in _PAYOUT_FAILED:
-        error = payout.get("error")
-        finish_payout(db, payout["refPayoutId"], m.FAILED,
-                      str(error.get("message") or status) if isinstance(error, dict) else str(status))
+    apply_payout_result(db, payout["refPayoutId"], payout_result(payout))
+
+
+def sync_payout(db: Session, settlement_id: int) -> Settlement:
+    """지급 중인 정산의 결과를 지급대행에 물어 반영한다. 웹훅이 오지 않았을 때 쓴다."""
+    settlement = db.get(Settlement, settlement_id)
+    if settlement is None:
+        raise HTTPException(status_code=404, detail="대상을 찾을 수 없습니다")
+    if settlement.status != m.PAYING:
+        return settlement
+    ref, requested_at = settlement.payout_ref, as_utc(settlement.payout_requested_at)
+    try:
+        result = get_payout_provider().lookup(ref, settlement.payout_id)
+    except (PayoutProviderError, PayoutResultUnknown) as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    if result is None:
+        # 요청이 아직 처리 중일 수 있어 시간을 두고 판단한다
+        if _now() - requested_at < PAYOUT_NOT_FOUND_AFTER:
+            return settlement
+        result = PayoutResult(m.FAILED, reason="지급대행 목록에 없는 요청입니다. 토스 상점관리자에서 확인한 뒤 다시 지급해 주세요")
+    return apply_payout_result(db, ref, result) or settlement
+
+
+def sync_paying_settlements(db: Session) -> list[int]:
+    """지급 중인 정산을 모두 확인하고, 결과가 정해진 정산 id를 돌려준다."""
+    ids = db.execute(select(Settlement.id).where(Settlement.status == m.PAYING).order_by(Settlement.id)).scalars().all()
+    done = []
+    for settlement_id in ids:
+        try:
+            if sync_payout(db, settlement_id).status != m.PAYING:
+                done.append(settlement_id)
+        except HTTPException as e:
+            logger.error("payout sync failed: settlement=%s %s", settlement_id, e.detail)
+        db.rollback()
+    return done
 
 
 # ─── 정산 계좌 ───────────────────────────────────────────────────────────────
@@ -660,21 +709,101 @@ def save_payout_account(db: Session, seller: User, values: dict) -> SellerPayout
         values["company_name"] = values["representative_name"] = values["business_address"] = None
     else:
         try:
-            seller.business_number = validate_korean_business_number(business_number).replace("-", "")
+            seller.business_number = verify_business_number(business_number)
+        except BusinessLookupError as e:
+            raise HTTPException(status_code=503, detail=str(e))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
     account = _seller_account(db, seller.id) or SellerPayoutAccount(user_id=seller.id)
+    if account.business_type != values["business_type"]:
+        account.provider_seller_id = None  # 지급대행은 등록한 판매자의 유형을 바꿀 수 없어 새로 등록한다
     for field, value in values.items():
         setattr(account, field, value)
     account.account_number_enc = _encrypt(account_number)
     account.account_last4 = account_number[-4:]
+    account.provider_status = account.provider_error = None  # 지급대행이 받아들일 때까지 지급하지 않는다
     db.add_all([account, seller])
     try:
         db.commit()
     except IntegrityError:  # 같은 사람이 동시에 두 번 등록
         db.rollback()
         raise HTTPException(status_code=409, detail="잠시 뒤 다시 시도해 주세요")
+    _sync_seller(db, seller)
     return account
+
+
+def _sync_seller(db: Session, seller: User) -> None:
+    """판매자와 계좌를 지급대행에 등록하거나 고친다. 실패하면 이유를 남기고 지급을 막는다."""
+    try:
+        provider = get_payout_provider()
+    except PayoutProviderError:
+        return  # 지급대행을 켜기 전. 첫 지급 때 등록한다
+    # 잠그고 읽어, 계좌를 연달아 바꿔도 마지막에 저장한 계좌가 지급대행에 남게 한다
+    account = _lock_or_404(db, SellerPayoutAccount, SellerPayoutAccount.user_id == seller.id)
+    business = account.business_type != m.INDIVIDUAL
+    profile = SellerProfile(
+        # refSellerId는 7~20자이고 다시 쓸 수 없어 등록할 때마다 새로 만든다
+        ref=f"sh{seller.id}-{uuid.uuid4().hex}"[:20], business_type=account.business_type,
+        email=seller.email, phone=account.phone, bank_code=account.bank_code,
+        account_number=_decrypt(account.account_number_enc), holder_name=account.holder_name,
+        company_name=account.company_name if business else None,
+        representative_name=account.representative_name if business else None,
+        business_number=seller.business_number if business else None,
+    )
+    try:
+        registered = provider.save_seller(profile, account.provider_seller_id)
+    except (PayoutProviderError, PayoutResultUnknown) as e:
+        logger.error("payout seller sync failed: user=%s %s", seller.id, e)
+        account.provider_error = str(e)[:300]
+    else:
+        account.provider_seller_id, account.provider_status = registered.id, registered.status
+        account.provider_error = None
+    db.commit()
+
+
+_SELLER_NOT_PAYABLE = {
+    m.SELLER_APPROVAL_REQUIRED: "판매자가 토스페이먼츠 본인인증을 아직 마치지 않았습니다",
+    m.SELLER_KYC_REQUIRED: "판매자가 토스페이먼츠 고객확인을 마쳐야 지급할 수 있습니다",
+}
+
+
+def _require_payable(account: SellerPayoutAccount) -> None:
+    if account.provider_error:
+        raise HTTPException(status_code=409, detail=f"판매자 계좌를 지급대행에 등록하지 못했습니다: {account.provider_error}")
+    if account.provider_status not in m.SELLER_PAYABLE:
+        raise HTTPException(status_code=409, detail=_SELLER_NOT_PAYABLE.get(
+            account.provider_status, "판매자를 지급대행에 아직 등록하지 않았습니다"))
+
+
+_SELLER_NOTICES = {
+    m.SELLER_PARTIALLY_APPROVED: ("정산 계좌 확인이 끝났어요", "이제 판매 대금을 받을 수 있습니다."),
+    m.SELLER_APPROVED: ("정산 계좌 확인이 끝났어요", "이제 판매 대금을 받을 수 있습니다."),
+    m.SELLER_KYC_REQUIRED: ("고객확인이 필요해요", "토스페이먼츠가 보낸 안내에 따라 고객확인을 마쳐야 정산금을 받을 수 있습니다."),
+}
+
+
+def _handle_seller_event(db: Session, seller: Any) -> None:
+    if not isinstance(seller, dict) or not isinstance(seller.get("id"), str):
+        raise HTTPException(status_code=400, detail="셀러 id가 필요합니다")
+    account = db.execute(
+        _locked(SellerPayoutAccount, SellerPayoutAccount.provider_seller_id == seller["id"])
+    ).scalar_one_or_none()
+    status = seller.get("status")
+    # provider_status가 비어 있으면 바꾼 계좌를 아직 보내지 못한 것이다. 보낸 뒤의 응답으로 상태를 정한다
+    if (
+        account is None or status not in m.SELLER_STATUSES
+        or account.provider_status is None or account.provider_status == status
+    ):
+        db.rollback()
+        return
+    before, account.provider_status = account.provider_status, status
+    user_id = account.user_id
+    db.commit()
+    # 일부 승인에서 전체 승인으로 바뀐 것은 판매자에게 달라지는 일이 없다
+    if status in _SELLER_NOTICES and not (before in m.SELLER_PAYABLE and status in m.SELLER_PAYABLE):
+        title, body = _SELLER_NOTICES[status]
+        notify(db, user_id=user_id, type="TRANSACTION", title=title, body=body,
+               reference_type="settlement", reference_id=user_id)
 
 
 # ─── 세금계산서 ──────────────────────────────────────────────────────────────

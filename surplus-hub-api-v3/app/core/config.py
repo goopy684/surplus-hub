@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import warnings
 
 from pydantic_settings import BaseSettings
@@ -103,6 +104,10 @@ class Settings(BaseSettings):
     TAX_INVOICE_PROVIDER: str = "sandbox"
     # 결제창을 여는 공개 키. PG_MODE=production인데 비어 있으면 결제를 열지 않는다
     TOSS_CLIENT_KEY: Optional[str] = None
+    # 지급대행 계약이 끝나고 보안 키를 받은 뒤 켠다. 꺼져 있으면 운영에서 정산 지급을 요청할 수 없다
+    TOSS_PAYOUTS_ENABLED: bool = False
+    # 국세청 사업자 상태조회 키(공공데이터포털의 "일반 인증키(Decoding)"). 없으면 체크섬만 확인한다
+    NTS_API_KEY: Optional[str] = None
     # 구매자에게 여는 결제수단. 카드를 추가할 때는 CARD를 넣고 토스 상점관리자의 결제 UI도 함께 바꾼다
     PAYMENT_METHODS: List[Literal["TRANSFER", "VIRTUAL_ACCOUNT", "CARD"]] = ["TRANSFER", "VIRTUAL_ACCOUNT"]
     # 기한이 지난 결제를 자동 구매확정하는 주기(분). 0이면 끈다
@@ -156,6 +161,13 @@ class Settings(BaseSettings):
         # 웹훅 비밀 키가 없으면 가상계좌 입금을 알 수 없으므로 셋이 모두 있어야 연다
         return self.PG_MODE == "production" and bool(
             self.TOSS_SECRET_KEY and self.TOSS_CLIENT_KEY and self.TOSS_WEBHOOK_SECRET
+        )
+
+    @property
+    def toss_payouts_ready(self) -> bool:
+        """지급대행을 부를 수 있는가. 웹훅 비밀 키가 요청 본문을 암호화하는 보안 키(16진수 64자)이기도 하다."""
+        return self.TOSS_PAYOUTS_ENABLED and self.PG_MODE == "production" and bool(
+            self.TOSS_SECRET_KEY and re.fullmatch(r"[0-9a-fA-F]{64}", self.TOSS_WEBHOOK_SECRET or "")
         )
 
     @property
