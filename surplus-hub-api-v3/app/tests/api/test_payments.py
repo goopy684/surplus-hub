@@ -208,7 +208,7 @@ def test_prepare_creates_pending_with_commission_snapshot(deal):
     data = d.prepare().json()["data"]
     assert data["status"] == "PENDING"
     assert (data["amount"], data["commissionRate"], data["commissionAmount"]) == (10_000, 3.5, 350)
-    assert data["pgProvider"] == "tosspayments"
+    assert data["pgProvider"] == "sandbox"
     assert d.tx.status == "CONFIRMED"  # 거래 상태 머신은 건드리지 않는다
 
 

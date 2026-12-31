@@ -16,6 +16,7 @@ UNIQUE = 'seller_payout_accounts_provider_seller_id_key'
 
 
 def upgrade() -> None:
+    op.add_column('seller_payout_accounts', sa.Column('provider_env', sa.String(30), nullable=True))
     op.add_column('seller_payout_accounts', sa.Column('provider_seller_id', sa.String(64), nullable=True))
     op.add_column('seller_payout_accounts', sa.Column('provider_status', sa.String(30), nullable=True))
     op.add_column('seller_payout_accounts', sa.Column('provider_error', sa.String(300), nullable=True))
@@ -26,5 +27,5 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_column('settlements', 'payout_id')
     op.drop_constraint(UNIQUE, 'seller_payout_accounts', type_='unique')
-    for name in ('provider_error', 'provider_status', 'provider_seller_id'):
+    for name in ('provider_error', 'provider_status', 'provider_seller_id', 'provider_env'):
         op.drop_column('seller_payout_accounts', name)

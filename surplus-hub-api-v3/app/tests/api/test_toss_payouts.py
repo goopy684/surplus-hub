@@ -89,8 +89,10 @@ def settled(client, db, deal, admin_headers):
     """구매확정된 거래와 그 정산. 판매자는 아직 지급대행에 등록하지 않은 상태로 둔다."""
     d = deal(price=10_000).confirmed()
     sid = _settle(client, admin_headers, d)
+    d.row.pg_provider = "tosspayments"  # 토스 live 키로 승인한 결제
+    db.commit()
     account = account_of(db, d)
-    account.provider_seller_id = account.provider_status = None
+    account.provider_env = account.provider_seller_id = account.provider_status = None
     db.commit()
 
     def status():
@@ -241,6 +243,52 @@ def test_account_is_locked_while_paying(client, db, settled, admin_headers):
         _webhook(client, {"eventType": "payout.changed", "entityBody": {**toss.payouts[0], "status": "FAILED"}})
         assert status().status == "FAILED"
         assert register_account(client, d.seller_h, accountNumber="3333012345678").status_code == 200
+
+
+def test_seller_from_trial_keys_is_registered_again_with_live_keys(client, db, settled, admin_headers):
+    d, sid, _ = settled
+    account = account_of(db, d)
+    account.provider_env, account.provider_seller_id, account.provider_status = "tosspayments-test", "seller_t", "APPROVED"
+    db.commit()
+    with live(FakeToss()) as toss:
+        assert _process(client, admin_headers, sid).json()["data"]["status"] == "PAYING"
+    assert "seller_t" not in toss.sellers and toss.payouts[0]["destination"] == "seller_1"
+    account = account_of(db, d)
+    assert (account.provider_env, account.provider_seller_id) == ("tosspayments", "seller_1")
+
+
+@pytest.mark.parametrize("approved_in", ["sandbox", "tosspayments-test"])
+def test_trial_payment_is_never_paid_out_with_real_money(client, db, deal, settled, admin_headers, approved_in):
+    d, sid, status = settled
+    d.row.pg_provider = approved_in
+    db.commit()
+    unsettled = deal(price=20_000).confirmed()  # 샌드박스에서 승인되어 아직 정산에 묶이지 않았다
+    with live(FakeToss()) as toss:
+        res = _process(client, admin_headers, sid)
+        assert res.status_code == 409 and approved_in in res.json()["detail"]
+        assert client.post(f"{ADMIN}/settlements/aggregate", headers=admin_headers).json()["data"]["items"] == []
+        assert toss.payouts == []
+    assert status().status == "PENDING" and unsettled.row.settlement_id is None
+
+
+def test_real_payment_is_not_closed_by_the_sandbox(client, db, deal, settled, admin_headers):
+    """결제를 급히 끄려고 PG_MODE를 sandbox로 되돌리면, 돈은 그대로인데 지급·환불한 것으로 적힐 수 있다."""
+    _, sid, status = settled
+    disputed = deal().delivered()
+    disputed.dispute()
+    disputed.row.pg_provider = "tosspayments"
+    db.commit()
+    assert _process(client, admin_headers, sid).status_code == 409
+    res = client.post(f"{ADMIN}/payments/{disputed.id}/resolve-dispute", headers=admin_headers, json={"resolution": "REFUNDED"})
+    assert res.status_code == 409 and "PG_MODE" in res.json()["detail"]
+    assert (status().status, disputed.row.status) == ("PENDING", "DISPUTED")
+    # 실제로 요청해 둔 지급을 샌드박스가 끝난 것으로 답하면 안 된다
+    row = status()
+    row.status, row.payout_id = "PAYING", "FPA_1"
+    row.payout_requested_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    db.commit()
+    assert _sync(client, admin_headers, sid).status_code == 409
+    assert svc.sync_paying_settlements(db) == [] and status().status == "PAYING"
 
 
 def test_rejected_payout_can_be_retried(client, settled, admin_headers):

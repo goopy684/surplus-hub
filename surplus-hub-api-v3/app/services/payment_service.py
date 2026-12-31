@@ -122,7 +122,24 @@ def _refund_account(payment: Payment) -> Optional[RefundAccount]:
     )
 
 
+def _require_same_pg(payment: Payment) -> None:
+    """시험 결제에 실제 돈을 보내거나, 실제 결제를 돈이 움직이지 않는 환경에서 끝난 것으로 적지 않는다."""
+    if payment.pg_provider != pg_provider.name:
+        raise HTTPException(status_code=409, detail=(
+            f"결제 #{payment.id}은 지금 설정과 다른 환경({payment.pg_provider})에서 승인되었습니다. "
+            "PG_MODE와 토스 키를 확인해 주세요"
+        ))
+
+
+def _require_settlement_pg(db: Session, settlement_id: int) -> None:
+    # 정산은 같은 환경의 결제만 묶으므로 하나만 본다
+    payment = db.query(Payment).filter(Payment.settlement_id == settlement_id).order_by(Payment.id).first()
+    if payment is not None:
+        _require_same_pg(payment)
+
+
 def _pg_cancel(db: Session, payment: Payment, reason: str) -> None:
+    _require_same_pg(payment)
     refund_account = _refund_account(payment)
     try:
         pg_provider.cancel(payment_key=payment.pg_payment_key, reason=reason, refund_account=refund_account)
@@ -259,7 +276,7 @@ def prepare_payment(db: Session, buyer: User, transaction_id: int, amount: int) 
 
 def _apply_approval(payment: Payment, payment_key: str, approval: PGApproval) -> None:
     """승인 결과를 반영한다. 가상계좌는 입금 전이면 WAITING_DEPOSIT, 돈이 들어왔으면 ESCROW_HELD."""
-    payment.pg_payment_key = payment_key
+    payment.pg_payment_key, payment.pg_provider = payment_key, pg_provider.name
     payment.method = approval.method
     if approval.virtual_account:
         payment.virtual_bank_code = approval.virtual_account.bank_code
@@ -528,6 +545,7 @@ def aggregate_settlements(db: Session, admin: User, ip: Optional[str]) -> list[S
     """구매확정됐고 아직 정산에 묶이지 않은 결제를 판매자별 정산으로 만든다."""
     payments = db.execute(_locked(
         Payment, Payment.status == m.CONFIRMED, Payment.settlement_id.is_(None),
+        Payment.pg_provider == pg_provider.name,
     )).scalars().all()
     by_seller: dict[int, list[Payment]] = defaultdict(list)
     for payment in payments:
@@ -580,7 +598,7 @@ def process_settlement(db: Session, admin: User, ip: Optional[str], settlement_i
     account = _seller_account(db, settlement.seller_id)
     if account is None:
         raise HTTPException(status_code=409, detail="판매자가 정산 계좌를 아직 등록하지 않았습니다")
-    if account.provider_status not in m.SELLER_PAYABLE:
+    if account.provider_status not in m.SELLER_PAYABLE or account.provider_env != pg_provider.name:
         # 등록하지 못했거나 심사 결과 웹훅을 놓쳤을 수 있다. 커밋하므로 정산을 잠그기 전에 끝낸다
         _sync_seller(db, settlement.seller)
 
@@ -588,6 +606,7 @@ def process_settlement(db: Session, admin: User, ip: Optional[str], settlement_i
     _require_unpaid(settlement)
     for payment in db.execute(_locked(Payment, Payment.settlement_id == settlement.id)).scalars():
         _require_status(payment, m.CONFIRMED)
+        _require_same_pg(payment)
     account = _lock_or_404(db, SellerPayoutAccount, SellerPayoutAccount.user_id == settlement.seller_id)
     _require_payable(account)
 
@@ -659,6 +678,7 @@ def sync_payout(db: Session, settlement_id: int) -> Settlement:
         raise HTTPException(status_code=404, detail="대상을 찾을 수 없습니다")
     if settlement.status != m.PAYING:
         return settlement
+    _require_settlement_pg(db, settlement.id)
     ref, requested_at = settlement.payout_ref, as_utc(settlement.payout_requested_at)
     try:
         result = get_payout_provider().lookup(ref, settlement.payout_id)
@@ -745,6 +765,8 @@ def _sync_seller(db: Session, seller: User) -> None:
         return  # 지급대행을 켜기 전. 첫 지급 때 등록한다
     # 잠그고 읽어, 계좌를 연달아 바꿔도 마지막에 저장한 계좌가 지급대행에 남게 한다
     account = _lock_or_404(db, SellerPayoutAccount, SellerPayoutAccount.user_id == seller.id)
+    if account.provider_env != pg_provider.name:  # 시험 환경에 등록한 판매자는 실제 환경에 없다
+        account.provider_env, account.provider_seller_id, account.provider_status = pg_provider.name, None, None
     business = account.business_type != m.INDIVIDUAL
     profile = SellerProfile(
         # refSellerId는 7~20자이고 다시 쓸 수 없어 등록할 때마다 새로 만든다

@@ -79,6 +79,7 @@ class SellerPayoutAccount(Base):
     account_last4 = Column(String(4), nullable=False)
     holder_name = Column(String(50), nullable=False)
     # 지급대행에 등록한 판매자. provider_status가 비어 있으면 위 계좌를 아직 보내지 못한 것이라 지급하지 않는다
+    provider_env = Column(String(30), nullable=True)  # 등록한 환경(payments.pg_provider와 같은 값). 다르면 다시 등록한다
     provider_seller_id = Column(String(64), nullable=True, unique=True)
     provider_status = Column(String(30), nullable=True)
     provider_error = Column(String(300), nullable=True)
