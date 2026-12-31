@@ -101,7 +101,16 @@ class Settings(BaseSettings):
     TOSS_SECRET_KEY: Optional[str] = None
     # 미설정이면 결제 웹훅은 503으로 닫힌다 (fail-closed)
     TOSS_WEBHOOK_SECRET: Optional[str] = None
+    # sandbox | bolta. 실제 결제를 여는 동안 sandbox면 세금계산서를 발행할 수 없다 (가짜 승인번호 방지)
     TAX_INVOICE_PROVIDER: str = "sandbox"
+    BOLTA_API_KEY: Optional[str] = None  # test_... | live_...
+    BOLTA_WEBHOOK_SECRET: Optional[str] = None  # whsec_...
+    # 세금계산서에 공급자로 적히는 플랫폼 사업자 정보
+    PLATFORM_BUSINESS_NUMBER: Optional[str] = None  # 숫자 10자리
+    PLATFORM_COMPANY_NAME: Optional[str] = None
+    PLATFORM_REPRESENTATIVE: Optional[str] = None
+    PLATFORM_ADDRESS: Optional[str] = None
+    PLATFORM_INVOICE_EMAIL: Optional[str] = None
     # 결제창을 여는 공개 키. PG_MODE=production인데 비어 있으면 결제를 열지 않는다
     TOSS_CLIENT_KEY: Optional[str] = None
     # 지급대행 계약이 끝나고 보안 키를 받은 뒤 켠다. 꺼져 있으면 운영에서 정산 지급을 요청할 수 없다
@@ -161,6 +170,18 @@ class Settings(BaseSettings):
         # 웹훅 비밀 키가 없으면 가상계좌 입금을 알 수 없으므로 셋이 모두 있어야 연다
         return self.PG_MODE == "production" and bool(
             self.TOSS_SECRET_KEY and self.TOSS_CLIENT_KEY and self.TOSS_WEBHOOK_SECRET
+        )
+
+    @property
+    def real_payments(self) -> bool:
+        """실제 돈이 오가는가. 토스 테스트 키로 production 흐름을 시험할 때는 아니다."""
+        return self.PG_MODE == "production" and not (self.TOSS_SECRET_KEY or "").startswith("test_")
+
+    @property
+    def bolta_ready(self) -> bool:
+        return bool(
+            self.BOLTA_API_KEY and re.fullmatch(r"\d{10}", self.PLATFORM_BUSINESS_NUMBER or "")
+            and self.PLATFORM_COMPANY_NAME and self.PLATFORM_REPRESENTATIVE and self.PLATFORM_INVOICE_EMAIL
         )
 
     @property

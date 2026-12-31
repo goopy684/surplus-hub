@@ -229,7 +229,9 @@ class SettlementOut(_Camel):
     processed_by: Optional[int]
     processed_at: Optional[datetime]
     created_at: Optional[datetime]
+    seller_business_type: Optional[str] = None  # 개인에게는 수수료 계산서를 발행하지 않는다
     platform_invoice_num: Optional[str] = None  # 발행된 플랫폼 수수료 계산서 승인번호
+    platform_invoice_status: Optional[str] = None  # 가장 최근 발행 요청의 상태
 
 
 class TaxInvoiceOut(_Camel):
@@ -242,7 +244,9 @@ class TaxInvoiceOut(_Camel):
     supply_amount: int
     vat_amount: int
     total_amount: int
-    nts_confirm_num: str
+    supply_date: Optional[date]
+    nts_confirm_num: Optional[str]
     provider: str
+    provider_message: Optional[str]
     status: str
     issued_at: datetime
