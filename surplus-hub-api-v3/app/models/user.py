@@ -17,6 +17,9 @@ class User(Base):
     trust_level = Column(Integer, default=1)
     manner_temperature = Column(Float, default=36.5)
 
+    # 사업자등록번호(숫자 10자리). 정산 계좌 등록과 사업자 인증이 함께 쓴다
+    business_number = Column(String(10), nullable=True)
+
     is_active = Column(Boolean, default=True)
     is_superuser = Column(Boolean, default=False)
     admin_role = Column(String, nullable=True, default=None)

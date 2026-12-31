@@ -20,11 +20,11 @@ from app.core.config import settings
 from app.core.security import create_access_token
 from app.models.admin import AdminAuditLog
 from app.models.material import Material
-from app.models.payment import CommissionSetting, Payment, Settlement, TaxInvoice
+from app.models.payment import CommissionSetting, Payment, SellerPayoutAccount, Settlement, TaxInvoice
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.services import payment_service as svc
-from app.services.pg_provider import PGProviderError, TossPaymentsProvider, pg_provider
+from app.services.pg_provider import PGApproval, PGProviderError, TossPaymentsProvider, pg_provider
 from app.services.tax_invoice_provider import SandboxTaxInvoiceProvider, TaxInvoiceProviderError
 
 PAY = "/api/v1/payments"
@@ -37,7 +37,7 @@ _seq = count()
 def _clean_tables(db):
     """집계·자동확정·설정은 전역이라 앞 테스트의 행이 새지 않게 이 기능의 테이블을 비운다."""
     db.rollback()
-    for model in (TaxInvoice, Payment, Settlement, CommissionSetting):
+    for model in (TaxInvoice, Payment, Settlement, CommissionSetting, SellerPayoutAccount):
         db.query(model).delete()
     db.commit()
     yield
@@ -163,9 +163,17 @@ def _audits(db, action, target_id) -> int:
 
 
 def _settle(client, admin_headers, deal_) -> int:
-    """집계 후 deal_이 묶인 정산 id."""
+    """집계 후 deal_이 묶인 정산 id. 지급할 수 있게 판매자 정산 계좌도 등록해 둔다."""
+    assert register_account(client, deal_.seller_h).status_code == 200
     assert client.post(f"{ADMIN}/settlements/aggregate", headers=admin_headers).status_code == 200
     return deal_.row.settlement_id
+
+
+def register_account(client, headers, **over):
+    return client.put(f"{PAY}/payout-account", headers=headers, json={
+        "businessType": "INDIVIDUAL", "phone": "010-1234-5678", "bankCode": "88",
+        "accountNumber": "110-123-456789", "holderName": "김판매", **over,
+    })
 
 
 def _process(client, headers, settlement_id):
@@ -214,7 +222,9 @@ def test_prepare_rejections(client, deal):
     assert client.post(f"{PAY}/prepare", json={"transactionId": d.tx_id, "amount": 1}).status_code in (401, 403)
 
 
-@pytest.mark.parametrize("status", ["PENDING", "ESCROW_HELD", "DELIVERED", "CONFIRMED", "DISPUTED", "SETTLED"])
+@pytest.mark.parametrize("status", [
+    "WAITING_DEPOSIT", "ESCROW_HELD", "DELIVERED", "CONFIRMED", "DISPUTED", "SETTLED",
+])
 def test_prepare_blocked_while_payment_active(deal, status):
     d = deal()
     d.prepare()
@@ -235,7 +245,7 @@ def test_prepare_race_hits_unique_index(deal, db):
     """사전 검사를 둘 다 통과한 동시 요청: uq_payments_active_transaction → 409."""
     d = deal()
     d.prepare()
-    with patch.object(svc, "_has_active_payment", return_value=False):
+    with patch.object(svc, "_active_payment", return_value=None):
         assert d.prepare().status_code == 409
     assert db.query(Payment).filter_by(transaction_id=d.tx_id).count() == 1
 
@@ -345,7 +355,8 @@ def test_payments_open_when_guard_does_not_apply(deal, env, mode, allow):
     d = deal()
     with patch.object(settings, "APP_ENV", env), patch.object(settings, "PG_MODE", mode), \
             patch.object(settings, "ALLOW_SANDBOX_PAYMENTS", allow), \
-            patch.object(pg_provider, "confirm"), patch.object(pg_provider, "cancel"):
+            patch.object(pg_provider, "confirm", return_value=PGApproval("DONE", "TRANSFER")), \
+            patch.object(pg_provider, "cancel"):
         assert d.held().cancel().json()["data"]["status"] == "REFUNDED"
 
 

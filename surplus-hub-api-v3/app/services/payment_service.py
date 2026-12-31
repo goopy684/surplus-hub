@@ -17,14 +17,23 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.banks import bank_name
+from app.core.business_number import validate_korean_business_number
+from app.core.cache import invalidate_material_caches
 from app.core.config import settings
+from app.core.crypto import CryptoConfigError, decrypt_pii, encrypt_pii
+from app.core.notify import notify
 from app.core.permissions import check_permission
+from app.crud.crud_transaction import crud_transaction
 from app.models import payment as m
 from app.models.admin import AdminAuditLog
-from app.models.payment import CommissionSetting, Payment, Settlement, TaxInvoice
+from app.models.payment import CommissionSetting, Payment, SellerPayoutAccount, Settlement, TaxInvoice
 from app.models.transaction import Transaction
 from app.models.user import User
-from app.services.pg_provider import PGProviderError, pg_provider
+from app.services.payout_provider import PayoutProviderError, PayoutRequest, get_payout_provider
+from app.services.pg_provider import (
+    DONE, WAITING_FOR_DEPOSIT, PGApproval, PGProviderError, RefundAccount, parse_approval, pg_provider,
+)
 from app.services.tax_invoice_provider import TaxInvoiceProviderError, get_tax_invoice_provider
 
 logger = logging.getLogger(__name__)
@@ -96,12 +105,75 @@ def _require_status(payment: Payment, *allowed: str) -> None:
         raise HTTPException(status_code=409, detail=f"현재 상태({payment.status})에서는 처리할 수 없습니다")
 
 
+def _refund_account(payment: Payment) -> Optional[RefundAccount]:
+    """입금된 가상계좌 환불에만 필요하다. 구매자가 아직 등록하지 않았으면 409."""
+    if payment.method != m.VIRTUAL_ACCOUNT or payment.status == m.WAITING_DEPOSIT:
+        return None
+    if not payment.refund_account_enc:
+        raise HTTPException(status_code=409, detail="구매자의 환불 계좌를 먼저 등록해야 합니다")
+    return RefundAccount(
+        bank_code=payment.refund_bank_code, account_number=_decrypt(payment.refund_account_enc),
+        holder_name=payment.refund_holder_name,
+    )
+
+
 def _pg_cancel(db: Session, payment: Payment, reason: str) -> None:
+    refund_account = _refund_account(payment)
     try:
-        pg_provider.cancel(payment_key=payment.pg_payment_key, reason=reason)
+        pg_provider.cancel(payment_key=payment.pg_payment_key, reason=reason, refund_account=refund_account)
     except PGProviderError as e:
         db.rollback()
         raise HTTPException(status_code=502, detail=str(e))
+
+
+def _encrypt(value: str) -> str:
+    try:
+        return encrypt_pii(value)
+    except CryptoConfigError as e:
+        logger.error("계좌번호를 암호화할 수 없습니다: %s", e)
+        raise HTTPException(status_code=503, detail="지금은 계좌를 저장할 수 없습니다")
+
+
+def _decrypt(token: str) -> str:
+    try:
+        return decrypt_pii(token)
+    except CryptoConfigError as e:
+        logger.error("계좌번호를 복호화할 수 없습니다: %s", e)
+        raise HTTPException(status_code=503, detail="지금은 계좌를 읽을 수 없습니다")
+
+
+# ─── 커밋 뒤에 하는 일 (실패해도 결제 상태는 바뀌지 않는다) ──────────────────
+
+def _notify(db: Session, payment: Payment, user_id: int, title: str, body: str) -> None:
+    notify(db, user_id=user_id, type="TRANSACTION", title=title, body=body,
+           reference_type="payment", reference_id=payment.id)
+
+
+def _after_held(db: Session, payment: Payment) -> None:
+    _notify(db, payment, payment.seller_id, "결제가 완료되었어요",
+            f"구매자가 {payment.amount:,}원을 결제했습니다. 자재를 전달한 뒤 '전달 완료'를 눌러 주세요.")
+
+
+def _after_purchase_confirmed(db: Session, payment: Payment) -> None:
+    """구매확정된 거래를 완료 처리해 재고를 차감한다. 재고 문제로 실패해도 구매확정은 유효하다."""
+    tx = db.get(Transaction, payment.transaction_id)
+    if tx is not None and tx.status == "CONFIRMED":
+        try:
+            crud_transaction.complete_transaction(db, db_obj=tx)
+            invalidate_material_caches()
+        except ValueError as e:
+            db.rollback()
+            logger.warning("payment %s confirmed but transaction %s not completed: %s", payment.id, tx.id, e)
+    _notify(db, payment, payment.seller_id, "구매가 확정되었어요",
+            f"{payment.amount - payment.commission_amount:,}원이 다음 정산에 포함됩니다.")
+
+
+def _after_refunded(db: Session, payment: Payment, *, to_seller: str) -> None:
+    """환불된 거래를 취소하고 예약된 매물을 다시 판매중으로 돌린다."""
+    crud_transaction.cancel_refunded(db, transaction_id=payment.transaction_id)
+    invalidate_material_caches()
+    _notify(db, payment, payment.buyer_id, "환불이 접수되었어요", f"{payment.amount:,}원을 환불합니다.")
+    _notify(db, payment, payment.seller_id, "거래가 환불되었어요", to_seller)
 
 
 # ─── 수수료 설정 ─────────────────────────────────────────────────────────────
@@ -136,10 +208,10 @@ def update_commission_setting(db: Session, admin: User, ip: Optional[str], chang
 
 # ─── 결제 ────────────────────────────────────────────────────────────────────
 
-def _has_active_payment(db: Session, transaction_id: int) -> bool:
-    return db.query(Payment.id).filter(
+def _active_payment(db: Session, transaction_id: int) -> Optional[Payment]:
+    return db.query(Payment).filter(
         Payment.transaction_id == transaction_id, Payment.status.in_(m.ACTIVE_STATUSES),
-    ).first() is not None
+    ).first()
 
 
 def prepare_payment(db: Session, buyer: User, transaction_id: int, amount: int) -> Payment:
@@ -148,11 +220,16 @@ def prepare_payment(db: Session, buyer: User, transaction_id: int, amount: int) 
         raise HTTPException(status_code=403, detail="구매자만 결제할 수 있습니다")
     if tx.status in ("CANCELLED", "COMPLETED"):
         raise HTTPException(status_code=409, detail="취소되었거나 완료된 거래는 결제할 수 없습니다")
+    if tx.status != "CONFIRMED":
+        raise HTTPException(status_code=409, detail="판매자가 거래를 확인한 뒤에 결제할 수 있습니다")
     if tx.price <= 0:
         raise HTTPException(status_code=400, detail="무료나눔 거래는 결제 대상이 아닙니다")
     if amount != tx.price:
         raise HTTPException(status_code=400, detail="결제 금액이 거래 금액과 다릅니다")
-    if _has_active_payment(db, tx.id):
+    active = _active_payment(db, tx.id)
+    if active is not None:
+        if active.status == m.PENDING:
+            return active  # 결제창을 닫았다가 다시 연 경우. 같은 주문번호로 이어서 결제한다
         raise HTTPException(status_code=409, detail="이미 진행 중인 결제가 있습니다")
 
     setting = get_commission_setting(db)
@@ -172,9 +249,23 @@ def prepare_payment(db: Session, buyer: User, transaction_id: int, amount: int) 
     return payment
 
 
-def _hold_escrow(payment: Payment, payment_key: str) -> None:
-    payment.status = m.ESCROW_HELD
+def _apply_approval(payment: Payment, payment_key: str, approval: PGApproval) -> None:
+    """승인 결과를 반영한다. 가상계좌는 입금 전이면 WAITING_DEPOSIT, 돈이 들어왔으면 ESCROW_HELD."""
     payment.pg_payment_key = payment_key
+    payment.method = approval.method
+    if approval.virtual_account:
+        payment.virtual_bank_code = approval.virtual_account.bank_code
+        payment.virtual_account_number = approval.virtual_account.account_number
+        payment.deposit_due_at = approval.virtual_account.due_at
+    if approval.status == WAITING_FOR_DEPOSIT:
+        payment.status = m.WAITING_DEPOSIT
+        payment.paid_at = None
+    else:
+        _hold_escrow(payment)
+
+
+def _hold_escrow(payment: Payment) -> None:
+    payment.status = m.ESCROW_HELD
     payment.paid_at = _now()
 
 
@@ -183,15 +274,47 @@ def confirm_payment(db: Session, buyer: User, order_id: str, payment_key: str, a
     _require_owner(payment, buyer, payment.buyer_id, admin_ok=False)
     if amount != payment.amount:
         raise HTTPException(status_code=400, detail="결제 금액이 주문과 다릅니다")
-    if payment.status == m.ESCROW_HELD and payment.pg_payment_key == payment_key:
+    if payment.status in (m.ESCROW_HELD, m.WAITING_DEPOSIT) and payment.pg_payment_key == payment_key:
         return payment  # 재시도 또는 웹훅 선도착
     _require_status(payment, m.PENDING)
+    # 결제창이 열려 있는 동안 거래가 취소·완료됐으면 승인하지 않는다. 승인 전이라 돈은 빠져나가지 않는다
+    if _lock_or_404(db, Transaction, Transaction.id == payment.transaction_id).status != "CONFIRMED":
+        raise HTTPException(status_code=409, detail="취소되었거나 완료된 거래는 결제할 수 없습니다")
     try:
-        pg_provider.confirm(payment_key=payment_key, order_id=order_id, amount=payment.amount)
+        approval = pg_provider.confirm(payment_key=payment_key, order_id=order_id, amount=payment.amount)
     except PGProviderError as e:
         db.rollback()
         raise HTTPException(status_code=502, detail=str(e))
-    _hold_escrow(payment, payment_key)
+    _apply_approval(payment, payment_key, approval)
+    db.commit()
+    if payment.status == m.ESCROW_HELD:
+        _after_held(db, payment)
+    return payment
+
+
+def simulate_deposit(db: Session, buyer: User, payment_id: int) -> Payment:
+    """sandbox 전용: 가상계좌에 입금된 것으로 처리한다. 운영에서는 웹훅이 이 일을 한다."""
+    if settings.PG_MODE != "sandbox":
+        raise HTTPException(status_code=404, detail="Not Found")
+    payment = _lock_or_404(db, Payment, Payment.id == payment_id)
+    _require_owner(payment, buyer, payment.buyer_id, admin_ok=False)
+    _require_status(payment, m.WAITING_DEPOSIT)
+    _hold_escrow(payment)
+    db.commit()
+    _after_held(db, payment)
+    return payment
+
+
+def set_refund_account(db: Session, buyer: User, payment_id: int, bank_code: str, account_number: str,
+                       holder_name: str) -> Payment:
+    payment = _lock_or_404(db, Payment, Payment.id == payment_id)
+    _require_owner(payment, buyer, payment.buyer_id, admin_ok=False)
+    if payment.method != m.VIRTUAL_ACCOUNT:
+        raise HTTPException(status_code=400, detail="가상계좌로 결제한 거래만 환불 계좌가 필요합니다")
+    _require_status(payment, m.ESCROW_HELD, m.DELIVERED, m.DISPUTED)
+    payment.refund_bank_code = bank_code
+    payment.refund_account_enc = _encrypt(account_number)
+    payment.refund_holder_name = holder_name
     db.commit()
     return payment
 
@@ -204,20 +327,23 @@ def _close(payment: Payment, status: str) -> None:
 def cancel_payment(db: Session, actor: User, ip: Optional[str], order_id: str, reason: str) -> Payment:
     payment = _lock_or_404(db, Payment, Payment.order_id == order_id)
     by_admin = _require_owner(payment, actor, payment.buyer_id)
-    _require_status(payment, m.PENDING, m.ESCROW_HELD)
+    _require_status(payment, m.PENDING, m.WAITING_DEPOSIT, m.ESCROW_HELD)
     before = payment.status
-    if before == m.ESCROW_HELD:
+    if before != m.PENDING:
         _pg_cancel(db, payment, reason)
     _close(payment, m.REFUNDED if before == m.ESCROW_HELD else m.CANCELLED)
     if by_admin:
         _audit(db, actor, ip, "CANCEL_PAYMENT", "payment", payment.id,
                {"from": before, "to": payment.status, "reason": reason})
     db.commit()
+    if payment.status == m.REFUNDED:
+        _after_refunded(db, payment, to_seller="전달 전에 결제가 취소되어 거래를 취소했습니다.")
     return payment
 
 
-def _webhook_payment_key(event: dict) -> str:
-    payment_key = event.get("paymentKey")
+def _webhook_payment_key(event: dict, payment: Payment) -> str:
+    # 가상계좌 입금 이벤트(DEPOSIT_CALLBACK)에는 paymentKey가 없다. 승인 때 저장한 값을 쓴다
+    payment_key = payment.pg_payment_key or event.get("paymentKey")
     if not isinstance(payment_key, str) or not 0 < len(payment_key) <= 200:
         raise HTTPException(status_code=400, detail="paymentKey가 필요합니다")
     return payment_key
@@ -227,7 +353,15 @@ def handle_toss_webhook(db: Session, payload: dict) -> Optional[Payment]:
     """서명 검증을 통과한 웹훅 처리. 역행·지연·중복 이벤트는 상태를 바꾸지 않는다.
 
     운영에서는 본문을 믿지 않고 토스 단건 조회 결과의 상태·금액만 쓴다.
+    결제가 아닌 이벤트(지급·셀러)는 None을 돌려준다.
     """
+    event_type = payload.get("eventType")
+    if event_type == "payout.changed":
+        _handle_payout_event(db, payload.get("entityBody"))
+        return None
+    if event_type == "seller.changed":
+        return None  # 셀러 심사 상태는 지급대행 연동 때 저장한다
+
     nested = payload.get("data")
     event: dict[str, Any] = nested if isinstance(nested, dict) else payload
     order_id = event.get("orderId")
@@ -235,34 +369,58 @@ def handle_toss_webhook(db: Session, payload: dict) -> Optional[Payment]:
         raise HTTPException(status_code=400, detail="orderId가 필요합니다")
     payment = _lock_or_404(db, Payment, Payment.order_id == order_id)
 
-    status, amount = event.get("status"), event.get("totalAmount", event.get("amount"))
     if settings.PG_MODE == "production":
         try:
-            remote = pg_provider.get_payment(payment_key=_webhook_payment_key(event)) or {}
+            remote = pg_provider.get_payment(payment_key=_webhook_payment_key(event, payment)) or {}
         except PGProviderError as e:
             db.rollback()
             raise HTTPException(status_code=502, detail=str(e))
         if remote.get("orderId") != payment.order_id:
             raise HTTPException(status_code=400, detail="PG 결제의 주문번호가 일치하지 않습니다")
-        status, amount = remote.get("status"), remote.get("totalAmount")
+        event = {**remote, "paymentKey": event.get("paymentKey")}
 
-    if status == "DONE":
-        if amount != payment.amount:
-            raise HTTPException(status_code=400, detail="결제 금액이 주문과 다릅니다")
-        if payment.status == m.PENDING:
-            _hold_escrow(payment, _webhook_payment_key(event))
-        elif payment.status in (m.CANCELLED, m.REFUNDED):
-            # 돈은 승인됐는데 우리 쪽은 닫힌 결제 — 자동 처리하지 않고 사람이 확인하게 남긴다
-            logger.warning("toss webhook DONE ignored: payment %s is %s", payment.id, payment.status)
-    elif status == "CANCELED":
-        if payment.status == m.PENDING:
-            _close(payment, m.CANCELLED)
-        elif payment.status == m.ESCROW_HELD:
-            _close(payment, m.REFUNDED)
-        elif payment.status not in (m.CANCELLED, m.REFUNDED):
-            logger.warning("toss webhook CANCELED ignored: payment %s is %s", payment.id, payment.status)
+    before = payment.status
+    _apply_webhook_status(payment, event)
     db.commit()
+    if payment.status == before:
+        return payment
+    if payment.status == m.ESCROW_HELD:
+        _after_held(db, payment)
+    elif payment.status == m.REFUNDED:
+        _after_refunded(db, payment, to_seller="결제가 취소되어 거래를 취소했습니다.")
     return payment
+
+
+def _apply_webhook_status(payment: Payment, event: dict) -> None:
+    status, before = event.get("status"), payment.status
+    if status in (DONE, WAITING_FOR_DEPOSIT):
+        if event.get("totalAmount", event.get("amount")) != payment.amount and (
+            status == DONE or before == m.PENDING
+        ):
+            raise HTTPException(status_code=400, detail="결제 금액이 주문과 다릅니다")
+        # 입금 오류로 은행이 입금을 되돌리면 DONE 뒤에 WAITING_FOR_DEPOSIT이 다시 온다
+        reverted = status == WAITING_FOR_DEPOSIT and before == m.ESCROW_HELD and payment.method == m.VIRTUAL_ACCOUNT
+        if before == m.PENDING:
+            _apply_approval(payment, _webhook_payment_key(event, payment), parse_approval(event))
+        elif status == DONE and before == m.WAITING_DEPOSIT:
+            _hold_escrow(payment)
+        elif reverted:
+            logger.warning("toss webhook deposit reverted: payment %s", payment.id)
+            payment.status, payment.paid_at = m.WAITING_DEPOSIT, None
+        elif status == DONE and before in (m.CANCELLED, m.REFUNDED):
+            # 돈은 승인됐는데 우리 쪽은 닫힌 결제 — 자동 처리하지 않고 사람이 확인하게 남긴다
+            logger.warning("toss webhook DONE ignored: payment %s is %s", payment.id, before)
+        elif status == WAITING_FOR_DEPOSIT and before in (m.DELIVERED, m.DISPUTED, m.CONFIRMED, m.SETTLED):
+            logger.error("toss webhook deposit reverted after delivery: payment %s is %s", payment.id, before)
+    elif status == "CANCELED":
+        if before in (m.PENDING, m.WAITING_DEPOSIT):
+            _close(payment, m.CANCELLED)
+        elif before == m.ESCROW_HELD:
+            _close(payment, m.REFUNDED)
+        elif before not in (m.CANCELLED, m.REFUNDED):
+            logger.warning("toss webhook CANCELED ignored: payment %s is %s", payment.id, before)
+    elif status == "EXPIRED" and before == m.WAITING_DEPOSIT:
+        _close(payment, m.CANCELLED)  # 입금 기한이 지났다. 거래는 그대로라 다시 결제할 수 있다
 
 
 # ─── 에스크로 진행 ───────────────────────────────────────────────────────────
@@ -285,6 +443,8 @@ def mark_delivered(db: Session, actor: User, ip: Optional[str], payment_id: int,
     if by_admin:
         _audit(db, actor, ip, "DELIVER_PAYMENT", "payment", payment.id, {"deliveryType": delivery_type})
     db.commit()
+    _notify(db, payment, payment.buyer_id, "자재가 전달되었어요",
+            f"확인한 뒤 구매확정을 눌러 주세요. {days}일 안에 문제를 신고하지 않으면 자동으로 확정됩니다.")
     return payment
 
 
@@ -296,6 +456,7 @@ def confirm_purchase(db: Session, actor: User, ip: Optional[str], payment_id: in
     if by_admin:
         _audit(db, actor, ip, "CONFIRM_PURCHASE", "payment", payment.id, {})
     db.commit()
+    _after_purchase_confirmed(db, payment)
     return payment
 
 
@@ -307,6 +468,9 @@ def open_dispute(db: Session, actor: User, payment_id: int, reason: str) -> Paym
     payment.status = m.DISPUTED
     payment.dispute_reason = reason
     db.commit()
+    other_id = payment.seller_id if actor.id == payment.buyer_id else payment.buyer_id
+    _notify(db, payment, other_id, "거래에 문제가 신고되었어요",
+            "운영팀이 확인할 때까지 대금 지급과 자동 구매확정을 멈춥니다.")
     return payment
 
 
@@ -321,6 +485,11 @@ def resolve_dispute(db: Session, admin: User, ip: Optional[str], payment_id: int
         _confirm_purchase(payment, _now())
     _audit(db, admin, ip, "RESOLVE_DISPUTE", "payment", payment.id, {"resolution": resolution, "note": note})
     db.commit()
+    if payment.status == m.REFUNDED:
+        _after_refunded(db, payment, to_seller="운영팀 확인 결과 구매자에게 환불했습니다.")
+    else:
+        _after_purchase_confirmed(db, payment)
+        _notify(db, payment, payment.buyer_id, "신고 처리가 끝났어요", "운영팀 확인 결과 구매확정으로 처리했습니다.")
     return payment
 
 
@@ -338,6 +507,9 @@ def auto_confirm_due_payments(db: Session, now: datetime, *, admin: Optional[Use
     if admin is not None:
         _audit(db, admin, ip, "AUTO_CONFIRM_PAYMENTS", "payment", None, {"paymentIds": ids})
     db.commit()
+    for payment in due:
+        _after_purchase_confirmed(db, payment)
+        _notify(db, payment, payment.buyer_id, "구매가 자동으로 확정되었어요", "확인 기한이 지나 구매확정으로 처리했습니다.")
     return ids
 
 
@@ -373,22 +545,124 @@ def aggregate_settlements(db: Session, admin: User, ip: Optional[str]) -> list[S
     return settlements
 
 
+def _mask_account(last4: str) -> str:
+    return f"****{last4}"
+
+
+def _seller_account(db: Session, seller_id: int) -> Optional[SellerPayoutAccount]:
+    return db.query(SellerPayoutAccount).filter(SellerPayoutAccount.user_id == seller_id).first()
+
+
 def process_settlement(db: Session, admin: User, ip: Optional[str], settlement_id: int) -> Settlement:
+    """판매자에게 지급을 요청한다. 결과가 바로 오지 않으면 PAYING으로 남고 웹훅이 마무리한다."""
     settlement = _lock_or_404(db, Settlement, Settlement.id == settlement_id)
-    if settlement.status != m.PENDING:
-        raise HTTPException(status_code=409, detail="이미 지급 처리된 정산입니다")
-    now = _now()
+    if settlement.status not in (m.PENDING, m.FAILED):
+        raise HTTPException(status_code=409, detail="이미 지급했거나 지급 중인 정산입니다")
+    account = _seller_account(db, settlement.seller_id)
+    if account is None:
+        raise HTTPException(status_code=409, detail="판매자가 정산 계좌를 아직 등록하지 않았습니다")
     for payment in db.execute(_locked(Payment, Payment.settlement_id == settlement.id)).scalars():
         _require_status(payment, m.CONFIRMED)
-        payment.status = m.SETTLED
-        payment.settled_at = now
-    settlement.status = m.COMPLETED
+    try:
+        provider = get_payout_provider()
+    except PayoutProviderError as e:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(e))
+
+    request = PayoutRequest(
+        ref=f"ST-{settlement.id}-{uuid.uuid4().hex[:12]}", amount=settlement.net_amount,
+        bank_code=account.bank_code, account_number=_decrypt(account.account_number_enc),
+        holder_name=account.holder_name,
+    )
+    settlement.status = m.PAYING
+    settlement.payout_ref = request.ref
+    settlement.payout_requested_at = _now()
+    settlement.payout_failure_reason = None
+    settlement.bank_name = bank_name(account.bank_code)
+    settlement.account_number = _mask_account(account.account_last4)
     settlement.processed_by = admin.id
-    settlement.processed_at = now
     _audit(db, admin, ip, "PROCESS_SETTLEMENT", "settlement", settlement.id,
-           {"sellerId": settlement.seller_id, "netAmount": settlement.net_amount})
+           {"sellerId": settlement.seller_id, "netAmount": settlement.net_amount, "payoutRef": request.ref})
+    # 요청 전에 커밋한다. 응답을 못 받고 죽어도 PAYING으로 남아 같은 돈을 두 번 보내지 않는다
     db.commit()
+    try:
+        result, reason = provider.request(request), None
+    except PayoutProviderError as e:
+        result, reason = m.FAILED, str(e)
+    if result != m.PAYING:
+        settlement = finish_payout(db, request.ref, result, reason) or settlement
     return settlement
+
+
+def finish_payout(db: Session, payout_ref: str, result: str, reason: Optional[str] = None) -> Optional[Settlement]:
+    """지급 결과를 반영한다. 지난 시도의 결과나 중복 이벤트는 무시한다."""
+    settlement = db.execute(_locked(Settlement, Settlement.payout_ref == payout_ref)).scalar_one_or_none()
+    if settlement is None or settlement.status != m.PAYING:
+        logger.warning("payout result ignored: ref=%s result=%s", payout_ref, result)
+        db.rollback()
+        return settlement
+    settlement.status = result
+    if result == m.COMPLETED:
+        now = _now()
+        settlement.processed_at = now
+        for payment in db.execute(_locked(Payment, Payment.settlement_id == settlement.id)).scalars():
+            payment.status = m.SETTLED
+            payment.settled_at = now
+    else:
+        settlement.payout_failure_reason = (reason or "지급에 실패했습니다")[:300]
+    db.commit()
+    if result == m.COMPLETED:
+        notify(db, user_id=settlement.seller_id, type="TRANSACTION", title="정산금을 보냈어요",
+               body=f"{settlement.net_amount:,}원을 {settlement.bank_name} 계좌로 보냈습니다.",
+               reference_type="settlement", reference_id=settlement.id)
+    return settlement
+
+
+# 토스 Payout.status 중 돈이 나가지 않은 채 끝난 상태
+_PAYOUT_FAILED = {"FAILED", "CANCELED", "DELETED", "REJECTED", "APPROVAL_REJECTED", "APPROVAL_EXPIRED"}
+
+
+def _handle_payout_event(db: Session, payout: Any) -> None:
+    if not isinstance(payout, dict) or not isinstance(payout.get("refPayoutId"), str):
+        raise HTTPException(status_code=400, detail="refPayoutId가 필요합니다")
+    status = payout.get("status")
+    if status == m.COMPLETED:
+        finish_payout(db, payout["refPayoutId"], m.COMPLETED)
+    elif status in _PAYOUT_FAILED:
+        error = payout.get("error")
+        finish_payout(db, payout["refPayoutId"], m.FAILED,
+                      str(error.get("message") or status) if isinstance(error, dict) else str(status))
+
+
+# ─── 정산 계좌 ───────────────────────────────────────────────────────────────
+
+def get_payout_account(db: Session, seller: User) -> Optional[SellerPayoutAccount]:
+    return _seller_account(db, seller.id)
+
+
+def save_payout_account(db: Session, seller: User, values: dict) -> SellerPayoutAccount:
+    """values는 PayoutAccountUpdate 필드. 사업자등록번호는 users.business_number에 저장한다."""
+    values = dict(values)
+    account_number, business_number = values.pop("account_number"), values.pop("business_number")
+    if values["business_type"] == m.INDIVIDUAL:
+        values["company_name"] = values["representative_name"] = None
+    else:
+        try:
+            seller.business_number = validate_korean_business_number(business_number).replace("-", "")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    account = _seller_account(db, seller.id) or SellerPayoutAccount(user_id=seller.id)
+    for field, value in values.items():
+        setattr(account, field, value)
+    account.account_number_enc = _encrypt(account_number)
+    account.account_last4 = account_number[-4:]
+    db.add_all([account, seller])
+    try:
+        db.commit()
+    except IntegrityError:  # 같은 사람이 동시에 두 번 등록
+        db.rollback()
+        raise HTTPException(status_code=409, detail="잠시 뒤 다시 시도해 주세요")
+    return account
 
 
 # ─── 세금계산서 ──────────────────────────────────────────────────────────────

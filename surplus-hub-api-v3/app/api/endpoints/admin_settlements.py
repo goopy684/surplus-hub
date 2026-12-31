@@ -9,11 +9,12 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api import deps
 from app.models import payment as m
-from app.models.payment import Payment, Settlement, TaxInvoice
+from app.models.payment import Payment, SellerPayoutAccount, Settlement, TaxInvoice
+from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.payment import (
-    CommissionSettingOut, CommissionSettingUpdate, DisputeResolve, PaymentOut, SettlementOut, TaxInvoiceIssue,
-    TaxInvoiceOut,
+    CommissionSettingOut, CommissionSettingUpdate, DisputeResolve, SettlementOut, TaxInvoiceIssue, TaxInvoiceOut,
+    payment_out,
 )
 from app.services import payment_service
 
@@ -35,8 +36,14 @@ def _settlements_out(db: Session, rows: list[Settlement]) -> list[SettlementOut]
             TaxInvoice.issuer_type == m.PLATFORM_COMMISSION,
         ).all()
     )
+    registered = {
+        user_id for (user_id,) in db.query(SellerPayoutAccount.user_id).filter(
+            SellerPayoutAccount.user_id.in_([s.seller_id for s in rows]),
+        )
+    }
     return [
         SettlementOut.model_validate(s).model_copy(update={
+            "payout_account_registered": s.seller_id in registered,
             "seller_name": s.seller.name if s.seller else None,
             "platform_invoice_num": invoices.get(s.id),
         })
@@ -46,6 +53,22 @@ def _settlements_out(db: Session, rows: list[Settlement]) -> list[SettlementOut]
 
 # ─── 분쟁 ────────────────────────────────────────────────────────────────────
 
+@router.get("/payments/disputes", summary="List open disputes, oldest first (MODERATOR+)")
+def list_disputes(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(viewer),
+) -> Any:
+    query = db.query(Payment).filter(Payment.status == m.DISPUTED)
+    rows = query.options(
+        joinedload(Payment.transaction).options(
+            joinedload(Transaction.material), joinedload(Transaction.buyer), joinedload(Transaction.seller),
+        )
+    ).order_by(Payment.updated_at, Payment.id).offset(skip).limit(limit).all()
+    return _ok({"items": [payment_out(p) for p in rows], "total": query.count()})
+
+
 @router.post("/payments/{payment_id}/resolve-dispute", summary="Resolve a dispute (ADMIN+)")
 def resolve_dispute(
     payment_id: int,
@@ -54,7 +77,7 @@ def resolve_dispute(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(operator),
 ) -> Any:
-    return _ok(PaymentOut.model_validate(payment_service.resolve_dispute(
+    return _ok(payment_out(payment_service.resolve_dispute(
         db, current_user, deps.get_client_ip(request), payment_id, body.resolution, body.note,
     )))
 
@@ -82,7 +105,7 @@ def put_commission_settings(
 
 @router.get("/settlements", summary="List settlements (MODERATOR+)")
 def list_settlements(
-    status: Optional[Literal["PENDING", "COMPLETED"]] = None,
+    status: Optional[Literal["PENDING", "PAYING", "COMPLETED", "FAILED"]] = None,
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
     db: Session = Depends(deps.get_db),
@@ -105,7 +128,8 @@ def settlement_summary(db: Session = Depends(deps.get_db), current_user: User = 
             func.sum(Settlement.commission_amount),
         ).group_by(Settlement.status)
     }
-    pending = by_status.get(m.PENDING, (0, 0, 0))
+    # 지급 전: 대기·지급 중·실패(다시 지급해야 함)를 합친다
+    unpaid = [by_status.get(status, (0, 0, 0)) for status in (m.PENDING, m.PAYING, m.FAILED)]
     completed = by_status.get(m.COMPLETED, (0, 0, 0))
     unsettled = db.query(func.count(Payment.id), func.coalesce(func.sum(Payment.amount), 0)).filter(
         Payment.status == m.CONFIRMED, Payment.settlement_id.is_(None),
@@ -114,8 +138,9 @@ def settlement_summary(db: Session = Depends(deps.get_db), current_user: User = 
     return _ok({
         "unsettledCount": unsettled[0],
         "unsettledAmount": int(unsettled[1]),
-        "pendingCount": pending[0],
-        "pendingNetAmount": int(pending[1]),
+        "pendingCount": sum(row[0] for row in unpaid),
+        "pendingNetAmount": sum(int(row[1]) for row in unpaid),
+        "failedCount": unpaid[2][0],
         "completedCount": completed[0],
         "completedNetAmount": int(completed[1]),
         "completedCommissionAmount": int(completed[2]),
@@ -151,11 +176,11 @@ def get_settlement(
     payments = db.query(Payment).filter(Payment.settlement_id == settlement_id).order_by(Payment.id).all()
     return _ok({
         **_settlements_out(db, [settlement])[0].model_dump(by_alias=True),
-        "payments": [PaymentOut.model_validate(p) for p in payments],
+        "payments": [payment_out(p) for p in payments],
     })
 
 
-@router.post("/settlements/{settlement_id}/process", summary="Mark a settlement as paid out (ADMIN+)")
+@router.post("/settlements/{settlement_id}/process", summary="Request payout for a settlement (ADMIN+)")
 def process_settlement(
     settlement_id: int,
     request: Request,
