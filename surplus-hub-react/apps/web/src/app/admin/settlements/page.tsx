@@ -14,6 +14,7 @@ import {
   useResolvePaymentDispute,
   useSettlements,
   useSettlementSummary,
+  useSyncSettlement,
   useTaxInvoices,
   useUpdateCommissionSettings,
 } from "@repo/core";
@@ -142,6 +143,17 @@ function CommissionForm({
   );
 }
 
+/** 지급 요청이나 결과 확인 뒤에 보여줄 말. 결과가 정해지지 않았으면 waiting을 쓴다. */
+const payoutMessage = (waiting: string) => (data: Settlement) => {
+  const result =
+    data.status === "COMPLETED"
+      ? "지급을 완료했습니다."
+      : data.status === "FAILED"
+        ? `지급에 실패했습니다. ${data.payoutFailureReason ?? ""}`.trim()
+        : waiting;
+  return `정산 #${data.id} ${result}`;
+};
+
 export default function AdminSettlementsPage() {
   const { user } = useAuth();
   const canEdit = !!user?.isSuperuser || ["SUPER_ADMIN", "ADMIN"].includes(user?.adminRole ?? "");
@@ -159,11 +171,12 @@ export default function AdminSettlementsPage() {
   const aggregate = useAggregateSettlements();
   const autoConfirm = useAutoConfirmPayments();
   const payout = useProcessSettlement();
+  const sync = useSyncSettlement();
   const issue = useIssueTaxInvoice();
   const resolve = useResolvePaymentDispute();
   const updateCommission = useUpdateCommissionSettings();
   const busy =
-    aggregate.isPending || autoConfirm.isPending || payout.isPending || issue.isPending || resolve.isPending;
+    aggregate.isPending || autoConfirm.isPending || payout.isPending || sync.isPending || issue.isPending || resolve.isPending;
 
   const notify = <T,>(success: (data: T) => string, failure: string) => ({
     onSuccess: (data: T) => setMessage({ ok: true, text: success(data) }),
@@ -195,17 +208,12 @@ export default function AdminSettlementsPage() {
     if (!window.confirm(`${seller}의 ${account} 계좌로 ${won(item.netAmount)}을 지급합니다. 되돌릴 수 없습니다. 계속하시겠습니까?`)) return;
     payout.mutate(
       item.id,
-      notify(
-        (data) =>
-          data.status === "COMPLETED"
-            ? `정산 #${item.id} 지급을 완료했습니다.`
-            : data.status === "FAILED"
-              ? `정산 #${item.id} 지급에 실패했습니다. ${data.payoutFailureReason ?? ""}`.trim()
-              : `정산 #${item.id} 지급을 요청했습니다. 결과가 오면 상태가 바뀝니다.`,
-        "지급 처리하지 못했습니다."
-      )
+      notify(payoutMessage("지급을 요청했습니다. 결과가 오면 상태가 바뀝니다."), "지급 처리하지 못했습니다.")
     );
   };
+
+  const handleSync = (item: Settlement) =>
+    sync.mutate(item.id, notify(payoutMessage("아직 지급 중입니다."), "지급 결과를 확인하지 못했습니다."));
 
   const handleResolve = (item: Payment, resolution: DisputeResolution) => {
     const action =
@@ -414,7 +422,9 @@ export default function AdminSettlementsPage() {
                           <span className="text-muted-foreground">정산 계좌 없음</span>
                         )
                       ) : item.status === "PAYING" ? (
-                        <span className="text-muted-foreground">결과 대기</span>
+                        <button type="button" onClick={() => handleSync(item)} disabled={!canEdit || busy} className={SMALL_BUTTON}>
+                          결과 확인
+                        </button>
                       ) : item.platformInvoiceNum ? (
                         <span className="text-muted-foreground">계산서 발행됨</span>
                       ) : item.commissionAmount > 0 ? (

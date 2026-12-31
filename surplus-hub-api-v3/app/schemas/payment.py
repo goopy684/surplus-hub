@@ -136,6 +136,9 @@ class PayoutAccountOut(_Camel):
     bank_name: str
     account_last4: str
     holder_name: str
+    # 지급대행 심사 상태와 등록 실패 이유. 아직 등록하지 않았으면 둘 다 비어 있다
+    provider_status: Optional[str]
+    provider_error: Optional[str]
     updated_at: Optional[datetime]
 
 

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app import schemas
 from app.api import deps
-from app.core.business_number import validate_korean_business_number
+from app.services.business_registry import BusinessLookupError, verify_business_number
 from app.crud.crud_user import crud_user
 from app.crud.crud_like import crud_material_like
 from app.crud.crud_subscription import crud_subscription
@@ -170,7 +170,9 @@ def verify_business(
     current_user: User = Depends(deps.get_current_active_user),
 ) -> Any:
     try:
-        formatted_number = validate_korean_business_number(verify_in.business_number)
+        number = verify_business_number(verify_in.business_number)
+    except BusinessLookupError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -209,7 +211,7 @@ def verify_business(
         "status": "success",
         "data": {
             **user_data.model_dump(),
-            "businessNumber": formatted_number,
+            "businessNumber": f"{number[:3]}-{number[3:5]}-{number[5:]}",
             "isBusinessVerified": True,
         },
     }

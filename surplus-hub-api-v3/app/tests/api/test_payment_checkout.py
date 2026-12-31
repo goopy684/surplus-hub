@@ -15,7 +15,7 @@ from app.models.transaction import Transaction
 from app.models.user import User
 from app.services import auto_confirm
 from app.services import payment_service as svc
-from app.services.payout_provider import PayoutProviderError
+from app.services.payout_provider import PayoutProviderError, PayoutResult
 from app.services.pg_provider import (
     PGApproval, PGProviderError, RefundAccount, TossPaymentsProvider, VirtualAccount, parse_approval, pg_provider,
 )
@@ -454,7 +454,7 @@ def test_payout_requires_account_and_provider(client, db, deal, admin_headers):
 def test_payout_failure_then_retry_then_webhook(client, db, deal, admin_headers):
     d = deal(price=10_000).confirmed()
     sid = _settle(client, admin_headers, d)
-    provider = _Provider(PayoutProviderError("계좌 오류"), "PAYING")
+    provider = _Provider(PayoutProviderError("계좌 오류"), PayoutResult("PAYING", id="FPA_1"))
     with patch.object(svc, "get_payout_provider", return_value=provider):
         failed = _process(client, admin_headers, sid).json()["data"]
         assert (failed["status"], failed["payoutFailureReason"]) == ("FAILED", "계좌 오류")
@@ -466,7 +466,7 @@ def test_payout_failure_then_retry_then_webhook(client, db, deal, admin_headers)
         assert _process(client, admin_headers, sid).status_code == 409  # 결과를 기다리는 동안 다시 보내지 않는다
 
     old, new = provider.requests
-    assert old.ref != new.ref and new.amount == 9_650 and new.account_number == "110123456789"
+    assert old.ref != new.ref and new.amount == 9_650 and new.seller_id.startswith("sandbox-sh")
 
     assert _payout_event(client, old.ref, "COMPLETED").status_code == 200  # 지난 시도의 결과는 무시한다
     assert _payout_event(client, new.ref, "IN_PROGRESS").status_code == 200
@@ -483,7 +483,7 @@ def test_payout_failure_then_retry_then_webhook(client, db, deal, admin_headers)
 def test_payout_webhook_failure_and_other_events(client, db, deal, admin_headers):
     d = deal().confirmed()
     sid = _settle(client, admin_headers, d)
-    with patch.object(svc, "get_payout_provider", return_value=_Provider("PAYING")) as p:
+    with patch.object(svc, "get_payout_provider", return_value=_Provider(PayoutResult("PAYING"))) as p:
         _process(client, admin_headers, sid)
         ref = p.return_value.requests[0].ref
     assert _payout_event(client, ref, "FAILED", error={"code": "X", "message": "예금주 불일치"}).status_code == 200

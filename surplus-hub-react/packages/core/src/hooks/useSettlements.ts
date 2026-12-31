@@ -9,6 +9,7 @@ import {
   fetchTaxInvoices,
   issueTaxInvoice,
   processSettlement,
+  syncSettlement,
   resolvePaymentDispute,
   updateCommissionSettings,
 } from "../api";
@@ -73,6 +74,8 @@ export const useAutoConfirmPayments = () =>
   useSettlementMutation<{ confirmedCount: number; paymentIds: number[] }, void>(() => autoConfirmPayments());
 
 export const useProcessSettlement = () => useSettlementMutation<Settlement, number>((id) => processSettlement(id));
+
+export const useSyncSettlement = () => useSettlementMutation<Settlement, number>((id) => syncSettlement(id));
 
 export const useUpdateCommissionSettings = () =>
   useSettlementMutation<CommissionSettings, CommissionSettingsUpdate>((body) => updateCommissionSettings(body));

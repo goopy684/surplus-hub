@@ -12,6 +12,7 @@ jest.mock('@repo/core', () => ({
   useAggregateSettlements: jest.fn(),
   useAutoConfirmPayments: jest.fn(),
   useProcessSettlement: jest.fn(),
+  useSyncSettlement: jest.fn(),
   useIssueTaxInvoice: jest.fn(),
   usePaymentDisputes: jest.fn(),
   useResolvePaymentDispute: jest.fn(),
@@ -21,7 +22,7 @@ jest.mock('../../../../contexts/AuthContext', () => ({ useAuth: jest.fn() }))
 
 const MUTATIONS = [
   'useAggregateSettlements', 'useAutoConfirmPayments', 'useProcessSettlement', 'useIssueTaxInvoice',
-  'useUpdateCommissionSettings', 'useResolvePaymentDispute',
+  'useUpdateCommissionSettings', 'useResolvePaymentDispute', 'useSyncSettlement',
 ] as const
 type Mutation = (typeof MUTATIONS)[number]
 type Query = 'useSettlements' | 'useSettlementSummary' | 'useCommissionSettings' | 'useTaxInvoices' | 'usePaymentDisputes'
@@ -160,12 +161,23 @@ describe('Admin Settlements — 동작', () => {
     }))
     render(<AdminSettlementsPage />)
     expect(screen.getByText('계좌 오류')).toBeInTheDocument()
-    expect(screen.getByText('결과 대기')).toBeInTheDocument()
     expect(screen.getByText('정산 계좌 없음')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '다시 지급' }))
     expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('신한은행 ****6789'))
-    act(() => mutate.useProcessSettlement.mock.calls[0]?.[1].onSuccess({ status: 'PAYING' }))
-    expect(screen.getByRole('status')).toHaveTextContent('지급을 요청했습니다')
+    act(() => mutate.useProcessSettlement.mock.calls[0]?.[1].onSuccess({ id: 5, status: 'PAYING' }))
+    expect(screen.getByRole('status')).toHaveTextContent('정산 #5 지급을 요청했습니다')
+
+    fireEvent.click(screen.getByRole('button', { name: '결과 확인' }))
+    const [id, { onSuccess, onError }] = mutate.useSyncSettlement.mock.calls[0]!
+    expect(id).toBe(6)
+    act(() => onSuccess({ id: 6, status: 'PAYING' }))
+    expect(screen.getByRole('status')).toHaveTextContent('정산 #6 아직 지급 중입니다')
+    act(() => onSuccess({ id: 6, status: 'FAILED', payoutFailureReason: '해지 계좌' }))
+    expect(screen.getByRole('status')).toHaveTextContent('정산 #6 지급에 실패했습니다. 해지 계좌')
+    act(() => onSuccess({ id: 6, status: 'COMPLETED' }))
+    expect(screen.getByRole('status')).toHaveTextContent('정산 #6 지급을 완료했습니다')
+    act(() => onError({ response: { data: { detail: '토스 응답이 없습니다' } } }))
+    expect(screen.getByRole('alert')).toHaveTextContent('토스 응답이 없습니다')
   })
 
   it('resolves disputes and blocks a refund without a refund account', () => {

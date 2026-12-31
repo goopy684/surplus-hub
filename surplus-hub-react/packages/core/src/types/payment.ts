@@ -87,6 +87,9 @@ export interface SellerInfo {
   phone: string | null;
 }
 
+/** 지급대행사(토스페이먼츠)의 판매자 심사 상태 */
+export type PayoutSellerStatus = "APPROVAL_REQUIRED" | "PARTIALLY_APPROVED" | "KYC_REQUIRED" | "APPROVED";
+
 export interface PayoutAccount {
   businessType: SellerBusinessType;
   businessNumber: string | null;
@@ -98,6 +101,10 @@ export interface PayoutAccount {
   bankName: string;
   accountLast4: string;
   holderName: string;
+  /** 지급대행에 아직 등록하지 않았으면 null */
+  providerStatus?: PayoutSellerStatus | null;
+  /** 지급대행이 계좌를 받아 주지 않은 이유 */
+  providerError?: string | null;
   updatedAt: string | null;
 }
 

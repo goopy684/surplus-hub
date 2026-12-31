@@ -1,4 +1,4 @@
-"""기한이 지난 결제를 주기적으로 자동 구매확정하는 백그라운드 작업.
+"""기한이 지난 결제를 자동 구매확정하고, 지급 중인 정산의 결과를 확인하는 주기 작업.
 
 워커마다 하나씩 돌지만 대상 행을 잠그고 상태를 다시 확인하므로 같은 결제를 두 번 확정하지 않는다.
 """
@@ -11,7 +11,7 @@ from typing import Optional
 
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.services.payment_service import auto_confirm_due_payments
+from app.services.payment_service import auto_confirm_due_payments, sync_paying_settlements
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,9 @@ def run_once() -> list[int]:
         ids = auto_confirm_due_payments(db, datetime.now(timezone.utc))
         if ids:
             logger.info("auto-confirmed payments: %s", ids)
+        paid = sync_paying_settlements(db)
+        if paid:
+            logger.info("payout results applied: settlements %s", paid)
         return ids
     finally:
         db.close()

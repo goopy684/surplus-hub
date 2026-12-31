@@ -98,7 +98,12 @@ class PGProvider(Protocol):
 
 
 class TossPaymentsProvider:
-    name = "tosspayments"
+    @property
+    def name(self) -> str:
+        """결제마다 남기는 승인 환경. 모드나 키를 바꾼 뒤 예전 결제를 다른 환경에서 환불하거나 지급하지 않게 한다."""
+        if settings.PG_MODE == "sandbox":
+            return "sandbox"
+        return "tosspayments-test" if (settings.TOSS_SECRET_KEY or "").startswith("test_") else "tosspayments"
 
     def confirm(self, *, payment_key: str, order_id: str, amount: int) -> PGApproval:
         if self._sandbox():
