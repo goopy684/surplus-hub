@@ -172,7 +172,7 @@ function CheckoutContent({ transactionId }: { transactionId: number }) {
     );
   }
 
-  const { payment, status, price } = tx.data;
+  const { payment, paymentAvailable, status, price } = tx.data;
   const backToList = <Link href="/profile/purchases" className={SECONDARY_BUTTON}>구매 내역 보기</Link>;
   if (me && !isBuyer) return <Notice title="구매자만 결제할 수 있습니다." />;
   if (payment && (isPaymentInProgress(payment.status) || ["CONFIRMED", "SETTLED"].includes(payment.status))) {
@@ -183,7 +183,7 @@ function CheckoutContent({ transactionId }: { transactionId: number }) {
       />
     );
   }
-  if (!config.data.enabled) return <Notice title="안전결제를 준비하고 있습니다." action={backToList} />;
+  if (!config.data.enabled || paymentAvailable === false) return <Notice title="안전결제를 준비하고 있습니다." action={backToList} />;
   if (status === "PENDING") {
     return <Notice title="판매자의 확인을 기다리고 있습니다." action={backToList}>판매자가 거래를 확인하면 결제할 수 있습니다.</Notice>;
   }

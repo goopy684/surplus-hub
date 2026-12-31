@@ -130,6 +130,7 @@ describe("결제 화면", () => {
 
   it.each([
     ["결제가 닫힘", () => mocked.usePaymentConfig.mockReturnValue(query({ ...CONFIG, enabled: false })), /준비하고 있습니다/],
+    ["파일럿 대상이 아님", () => mocked.useTransactionDetail.mockReturnValue(query({ ...TX, paymentAvailable: false })), /준비하고 있습니다/],
     ["판매자 확인 전", () => mocked.useTransactionDetail.mockReturnValue(query({ ...TX, status: "PENDING" })), /판매자의 확인/],
     ["취소된 거래", () => mocked.useTransactionDetail.mockReturnValue(query({ ...TX, status: "CANCELLED" })), /결제할 수 없는/],
     ["판매자 미등록", () => mocked.useSellerInfo.mockReturnValue(query({ registered: false })), /정산 정보 등록을 기다리고/],

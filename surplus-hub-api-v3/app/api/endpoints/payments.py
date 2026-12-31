@@ -111,7 +111,7 @@ def toss_webhook(
 def get_config(db: Session = Depends(deps.get_db)) -> Any:
     enabled, commission = settings.payments_enabled, payment_service.get_commission_setting(db)
     return {"status": "success", "data": PaymentConfigOut(
-        enabled=enabled, mode=settings.PG_MODE,
+        enabled=enabled, limited=settings.payments_limited, mode=settings.PG_MODE,
         client_key=settings.TOSS_CLIENT_KEY if enabled and settings.PG_MODE == "production" else None,
         methods=list(settings.PAYMENT_METHODS),
         direct_auto_confirm_days=commission.direct_auto_confirm_days,

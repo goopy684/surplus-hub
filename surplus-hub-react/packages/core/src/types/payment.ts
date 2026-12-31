@@ -16,6 +16,8 @@ export type DeliveryType = "DIRECT" | "DELIVERY";
 export interface PaymentConfig {
   /** false면 결제 화면을 열지 않고 기존 직거래 흐름만 쓴다 */
   enabled: boolean;
+  /** 일부 판매자나 금액에만 열었다. 거래마다 쓸 수 있는지는 Transaction.paymentAvailable을 본다 */
+  limited?: boolean;
   mode: "sandbox" | "production";
   clientKey: string | null;
   methods: PaymentMethod[];

@@ -8,6 +8,7 @@ import {
   useConfirmTransaction,
   useCurrentUser,
   useMyTransactions,
+  needsPayoutAccount,
   usePaymentConfig,
   usePayoutAccount,
 } from "@repo/core";
@@ -84,7 +85,7 @@ function SalesContent() {
         <h1 className="text-[17px] font-extrabold tracking-[-0.4px] text-foreground">판매 내역</h1>
       </div>
 
-      {paymentConfig?.enabled && <PayoutAccountBanner />}
+      {needsPayoutAccount(paymentConfig, sales) && <PayoutAccountBanner />}
 
       {isLoading ? (
         <div className="flex items-center justify-center py-20">

@@ -4,6 +4,7 @@ import {
   BANKS,
   canCheckout,
   isPaymentInProgress,
+  needsPayoutAccount,
   paymentActions,
   paymentRole,
   paymentStatusLabel,
@@ -62,6 +63,16 @@ describe("안전결제 공용 규칙", () => {
     expect(Object.values(paymentActions(payment({ status: "DELIVERED" }), null)).some(Boolean)).toBe(false);
   });
 
+  it("일부에게만 열었으면 안전결제를 쓸 수 있는 판매자에게만 계좌 등록을 권한다", () => {
+    const sale = (paymentAvailable: boolean) => [{ paymentAvailable }] as Transaction[];
+    const open = { enabled: true, limited: false } as PaymentConfig;
+    expect(needsPayoutAccount(open, [])).toBe(true);
+    expect(needsPayoutAccount({ ...open, limited: true }, sale(true))).toBe(true);
+    expect(needsPayoutAccount({ ...open, limited: true }, sale(false))).toBe(false);
+    expect(needsPayoutAccount({ ...open, enabled: false }, sale(true))).toBe(false);
+    expect(needsPayoutAccount(undefined, sale(true))).toBe(false);
+  });
+
   it("결제가 닫혀 있거나 돈이 걸려 있으면 결제하기를 보이지 않는다", () => {
     const on = { enabled: true } as PaymentConfig;
     const tx = (over: Partial<Transaction> = {}) => ({ status: "CONFIRMED", price: 100, ...over }) as Transaction;
@@ -70,6 +81,7 @@ describe("안전결제 공용 규칙", () => {
     expect(canCheckout(tx({ payment: { id: 1, status: "PENDING" } }), on)).toBe(true);
     expect(canCheckout(tx(), undefined)).toBe(false);
     expect(canCheckout(tx(), { enabled: false } as PaymentConfig)).toBe(false);
+    expect(canCheckout(tx({ paymentAvailable: false }), on)).toBe(false);
     expect(canCheckout(tx({ status: "PENDING" }), on)).toBe(false);
     expect(canCheckout(tx({ price: 0 }), on)).toBe(false);
     expect(canCheckout(tx({ payment: { id: 1, status: "WAITING_DEPOSIT" } }), on)).toBe(false);
