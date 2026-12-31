@@ -203,9 +203,14 @@ export const isPaymentInProgress = (status?: PaymentStatus): boolean =>
 /** 거래 카드에 "결제하기"를 보일 수 있는가 */
 export const canCheckout = (tx: Transaction, config?: PaymentConfig): boolean =>
   !!config?.enabled &&
+  tx.paymentAvailable !== false &&
   tx.status === "CONFIRMED" &&
   tx.price > 0 &&
   (!tx.payment || tx.payment.status === "PENDING" || tx.payment.status === "CANCELLED");
+
+/** 판매 내역에서 정산 계좌 등록을 권할 것인가. 일부에게만 열었으면 안전결제를 쓸 수 있는 판매가 있을 때만 권한다. */
+export const needsPayoutAccount = (config: PaymentConfig | undefined, sales: Transaction[]): boolean =>
+  !!config?.enabled && (!config.limited || sales.some((tx) => tx.paymentAvailable));
 
 /** 토스 orderName은 최대 100자 */
 export const paymentOrderName = (payment: Pick<Payment, "materialTitle" | "transactionId">): string =>

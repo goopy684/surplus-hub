@@ -397,7 +397,7 @@ function ChatRoomContent({ params }: { params: { id: string } }) {
               <h3 className="text-destructive font-bold text-sm mb-1">안전거래 알림</h3>
               <p className="text-destructive/80 text-xs">
                 외부 계좌 입금은 사기 피해 위험이 있습니다.{" "}
-                {paymentConfig?.enabled
+                {paymentConfig?.enabled && !paymentConfig.limited
                   ? "앱 내 안전결제를 이용해주세요."
                   : "송금하기 전에 직접 만나 자재를 확인해주세요."}
               </p>

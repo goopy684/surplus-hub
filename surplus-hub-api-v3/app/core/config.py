@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     NTS_API_KEY: Optional[str] = None
     # 구매자에게 여는 결제수단. 카드를 추가할 때는 CARD를 넣고 토스 상점관리자의 결제 UI도 함께 바꾼다
     PAYMENT_METHODS: List[Literal["TRANSFER", "VIRTUAL_ACCOUNT", "CARD"]] = ["TRANSFER", "VIRTUAL_ACCOUNT"]
+    # 안전결제를 열 판매자의 회원 id. 비어 있으면 모두에게 연다. [0]이면 진행 중인 결제는 두고 새 결제만 멈춘다
+    PAYMENT_SELLER_IDS: List[int] = []
+    # 안전결제 한 건의 최대 금액(원). 0이면 제한하지 않는다
+    PAYMENT_MAX_AMOUNT: int = 0
     # 기한이 지난 결제를 자동 구매확정하는 주기(분). 0이면 끈다
     AUTO_CONFIRM_INTERVAL_MINUTES: int = 10
     # 계좌번호 암호화 키(base64 32바이트). local/test 밖에서 비어 있으면 계좌 저장이 503으로 막힌다
@@ -152,6 +156,19 @@ class Settings(BaseSettings):
         """개발자 PC·테스트인가. APP_ENV를 빠뜨리면 기본값 local로 배포되므로 Railway 변수도 본다."""
         on_railway = os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_ENVIRONMENT_NAME")
         return not on_railway and self.APP_ENV.lower() in ("local", "test")
+
+    @property
+    def payments_limited(self) -> bool:
+        """일부 판매자나 금액에만 결제를 열었는가 (소액 파일럿)."""
+        return bool(self.PAYMENT_SELLER_IDS) or self.PAYMENT_MAX_AMOUNT > 0
+
+    def accepts_payment(self, seller_id: int, price: int) -> bool:
+        """이 거래에 안전결제를 쓸 수 있는가."""
+        return (
+            self.payments_enabled and price > 0
+            and (not self.PAYMENT_SELLER_IDS or seller_id in self.PAYMENT_SELLER_IDS)
+            and (self.PAYMENT_MAX_AMOUNT <= 0 or price <= self.PAYMENT_MAX_AMOUNT)
+        )
 
     @property
     def payments_enabled(self) -> bool:

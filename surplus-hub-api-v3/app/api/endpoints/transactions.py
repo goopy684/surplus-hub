@@ -40,6 +40,7 @@ def _format_transaction(t, has_reviewed: bool = False, payment: Optional[dict] =
         "hasReviewed": bool(has_reviewed),
         "note": t.note,
         "payment": payment,
+        "paymentAvailable": settings.accepts_payment(t.seller_id, t.price or 0),
         "createdAt": t.created_at.isoformat() if t.created_at else None,
         "confirmedAt": t.confirmed_at.isoformat() if t.confirmed_at else None,
         "completedAt": t.completed_at.isoformat() if t.completed_at else None,
@@ -199,7 +200,7 @@ def confirm_transaction(
     invalidate_material_caches()
 
     # Notify the buyer that the seller accepted. 안전결제가 열려 있으면 결제 화면으로 바로 보낸다
-    payable = settings.payments_enabled and tx.price > 0
+    payable = settings.accepts_payment(tx.seller_id, tx.price)
     notify(
         db,
         user_id=tx.buyer_id,

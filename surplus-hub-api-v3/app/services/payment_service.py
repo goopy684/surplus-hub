@@ -248,6 +248,8 @@ def prepare_payment(db: Session, buyer: User, transaction_id: int, amount: int) 
         raise HTTPException(status_code=400, detail="무료나눔 거래는 결제 대상이 아닙니다")
     if amount != tx.price:
         raise HTTPException(status_code=400, detail="결제 금액이 거래 금액과 다릅니다")
+    if not settings.accepts_payment(tx.seller_id, tx.price):
+        raise HTTPException(status_code=409, detail="아직 안전결제를 쓸 수 없는 거래입니다")
     active = _active_payment(db, tx.id)
     if active is not None:
         if active.status == m.PENDING:

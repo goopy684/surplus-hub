@@ -26,6 +26,8 @@ export interface Transaction {
   completedAt?: string;
   /** 이 거래의 가장 최근 안전결제. 없으면 직거래로 진행 중이다. */
   payment?: { id: number; status: PaymentStatus };
+  /** false면 이 거래에는 안전결제를 열지 않았다 */
+  paymentAvailable?: boolean;
 }
 
 export interface TransactionResponse {

@@ -81,6 +81,36 @@ def test_config_tells_client_whether_to_show_checkout(client, env, mode, keys, e
     assert "sk" not in data.values()
 
 
+@pytest.mark.parametrize("limits,opens", [
+    ({"PAYMENT_SELLER_IDS": ["seller"]}, True), ({"PAYMENT_SELLER_IDS": [0]}, False),
+    ({"PAYMENT_MAX_AMOUNT": 10_000}, True), ({"PAYMENT_MAX_AMOUNT": 9_999}, False),
+    ({"PAYMENT_SELLER_IDS": ["seller"], "PAYMENT_MAX_AMOUNT": 9_999}, False),
+])
+def test_pilot_opens_payment_only_for_chosen_deals(client, deal, limits, opens):
+    d = deal(price=10_000)
+    if "PAYMENT_SELLER_IDS" in limits:
+        limits = {**limits, "PAYMENT_SELLER_IDS": [d.seller.id if i == "seller" else i for i in limits["PAYMENT_SELLER_IDS"]]}
+    with patch.multiple(settings, **limits):
+        assert client.get(f"{PAY}/config").json()["data"]["limited"] is True
+        tx = client.get(f"/api/v1/transactions/{d.tx_id}", headers=d.buyer_h).json()["data"]
+        assert tx["paymentAvailable"] is opens
+        res = d.prepare()
+    assert res.status_code == (200 if opens else 409)
+    assert opens or "아직 안전결제" in res.json()["detail"]
+
+
+def test_prepare_is_closed_until_every_toss_key_is_set(deal):
+    keys = {"TOSS_SECRET_KEY": "sk", "TOSS_CLIENT_KEY": "ck", "TOSS_WEBHOOK_SECRET": None}
+    with patch.multiple(settings, PG_MODE="production", **keys):
+        assert deal().prepare().status_code == 409
+
+
+def test_closing_the_pilot_keeps_paid_deals_moving(client, deal):
+    d = deal().held()
+    with patch.object(settings, "PAYMENT_SELLER_IDS", [0]):
+        assert d.deliver().status_code == 200 and d.purchase().status_code == 200
+
+
 # ─── 결제 준비·재개 ──────────────────────────────────────────────────────────
 
 def test_prepare_requires_seller_confirmation(deal):

@@ -28,6 +28,7 @@ const mapTransaction = (raw: unknown): Transaction => {
     confirmedAt: readString(item.confirmedAt ?? item.confirmed_at),
     completedAt: readString(item.completedAt ?? item.completed_at),
     payment: mapPaymentRef(item.payment),
+    paymentAvailable: typeof item.paymentAvailable === "boolean" ? item.paymentAvailable : undefined,
   };
 };
 
