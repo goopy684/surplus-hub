@@ -37,7 +37,8 @@ _seq = count()
 def _clean_tables(db):
     """집계·자동확정·설정은 전역이라 앞 테스트의 행이 새지 않게 이 기능의 테이블을 비운다."""
     db.rollback()
-    for model in (TaxInvoice, Payment, Settlement, CommissionSetting, SellerPayoutAccount):
+    # 결제 id가 1부터 다시 시작하므로 같은 id를 가리키는 감사 기록도 함께 비운다
+    for model in (TaxInvoice, Payment, Settlement, CommissionSetting, SellerPayoutAccount, AdminAuditLog):
         db.query(model).delete()
     db.commit()
     yield
