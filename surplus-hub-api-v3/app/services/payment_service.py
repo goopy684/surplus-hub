@@ -714,7 +714,12 @@ def save_payout_account(db: Session, seller: User, values: dict) -> SellerPayout
             raise HTTPException(status_code=503, detail=str(e))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-    account = _seller_account(db, seller.id) or SellerPayoutAccount(user_id=seller.id)
+    account = db.execute(
+        _locked(SellerPayoutAccount, SellerPayoutAccount.user_id == seller.id)
+    ).scalar_one_or_none() or SellerPayoutAccount(user_id=seller.id)
+    # 예약한 지급은 며칠 뒤에 나갈 수 있다. 그 사이 계좌를 바꾸면 관리자가 확인한 계좌와 다른 곳으로 돈이 간다
+    if db.query(Settlement.id).filter(Settlement.seller_id == seller.id, Settlement.status == m.PAYING).first():
+        raise HTTPException(status_code=409, detail="지급 중인 정산금이 있습니다. 지급이 끝난 뒤 계좌를 바꿔 주세요")
     if account.business_type != values["business_type"]:
         account.provider_seller_id = None  # 지급대행은 등록한 판매자의 유형을 바꿀 수 없어 새로 등록한다
     for field, value in values.items():

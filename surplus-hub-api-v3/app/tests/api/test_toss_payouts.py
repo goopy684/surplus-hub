@@ -230,6 +230,19 @@ def test_payout_request_then_completed_webhook(client, settled, admin_headers):
     assert status().status == "COMPLETED" and d.row.status == "SETTLED"
 
 
+def test_account_is_locked_while_paying(client, db, settled, admin_headers):
+    d, sid, status = settled
+    with live(FakeToss()) as toss:
+        _process(client, admin_headers, sid)
+        res = register_account(client, d.seller_h, accountNumber="3333012345678")
+        assert res.status_code == 409 and "지급 중" in res.json()["detail"]
+        assert toss.sellers["seller_1"]["account"]["accountNumber"] == "110123456789"
+        assert account_of(db, d).account_last4 == "6789"
+        _webhook(client, {"eventType": "payout.changed", "entityBody": {**toss.payouts[0], "status": "FAILED"}})
+        assert status().status == "FAILED"
+        assert register_account(client, d.seller_h, accountNumber="3333012345678").status_code == 200
+
+
 def test_rejected_payout_can_be_retried(client, settled, admin_headers):
     d, sid, status = settled
     with live(FakeToss()) as toss:
