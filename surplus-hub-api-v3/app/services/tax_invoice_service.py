@@ -14,7 +14,9 @@ from sqlalchemy.orm import Session
 from app.models import payment as m
 from app.models.payment import Payment, SellerPayoutAccount, Settlement, TaxInvoice
 from app.models.user import User
-from app.services.payment_service import KST, _audit, _lock_or_404, _locked, _now, as_utc, round_half_up
+from app.services.payment_service import (
+    KST, _audit, _lock_or_404, _locked, _now, _require_same_pg, _require_settlement_pg, as_utc, round_half_up,
+)
 from app.services.tax_invoice_provider import (
     InvoiceRecipient, InvoiceRequest, InvoiceResult, TaxInvoiceProviderError, TaxInvoiceResultUnknown,
     get_tax_invoice_provider,
@@ -53,6 +55,7 @@ def issue_tax_invoice(db: Session, admin: User, ip: Optional[str], issuer_type: 
         settlement = _lock_or_404(db, Settlement, Settlement.id == settlement_id)
         if settlement.status != m.COMPLETED:
             raise HTTPException(status_code=409, detail="지급 완료된 정산만 발행할 수 있습니다")
+        _require_settlement_pg(db, settlement.id)  # 시험 정산의 계산서가 국세청으로 가지 않게 한다
         issuer_id, recipient_id, total = None, settlement.seller_id, settlement.commission_amount
         duplicate, supplied_at = TaxInvoice.settlement_id == settlement.id, settlement.processed_at
         item_name = f"안전결제 이용 수수료 (정산 {settlement.id})"
@@ -62,6 +65,7 @@ def issue_tax_invoice(db: Session, admin: User, ip: Optional[str], issuer_type: 
         payment = _lock_or_404(db, Payment, Payment.id == payment_id)
         if payment.status != m.SETTLED:
             raise HTTPException(status_code=409, detail="정산 완료된 결제만 발행할 수 있습니다")
+        _require_same_pg(payment)
         settlement_id = payment.settlement_id
         issuer_id, recipient_id, total = payment.seller_id, payment.buyer_id, payment.amount
         duplicate, supplied_at = TaxInvoice.payment_id == payment.id, payment.settled_at

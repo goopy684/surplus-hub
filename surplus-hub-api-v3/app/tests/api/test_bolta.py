@@ -282,3 +282,13 @@ def test_unconfigured_provider_leaves_no_record(client, db, paid, admin_headers)
     with live(FakeBolta()):
         invoice_id = issue(client, admin_headers, sid).json()["data"]["id"]
     assert sync(client, admin_headers, invoice_id).status_code == 502  # 발행 뒤 공급자 설정을 바꾼 경우
+
+
+def test_trial_settlement_is_never_invoiced_for_real(client, db, paid, admin_headers):
+    d, sid = paid
+    d.row.pg_provider = "tosspayments-test"
+    db.commit()
+    with live(FakeBolta()) as bolta:
+        res = issue(client, admin_headers, sid)
+    assert res.status_code == 409 and "tosspayments-test" in res.json()["detail"]
+    assert bolta.requests == {} and db.query(TaxInvoice).count() == 0
