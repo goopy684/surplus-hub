@@ -231,6 +231,9 @@ def prepare_payment(db: Session, buyer: User, transaction_id: int, amount: int) 
         if active.status == m.PENDING:
             return active  # 결제창을 닫았다가 다시 연 경우. 같은 주문번호로 이어서 결제한다
         raise HTTPException(status_code=409, detail="이미 진행 중인 결제가 있습니다")
+    # 판매자 정보를 결제 전에 보여줄 의무가 있고(전자상거래법 제20조), 계좌가 없으면 대금을 보낼 수 없다
+    if _seller_account(db, tx.seller_id) is None:
+        raise HTTPException(status_code=409, detail="판매자가 정산 정보를 등록한 뒤에 결제할 수 있습니다")
 
     setting = get_commission_setting(db)
     payment = Payment(
@@ -640,12 +643,21 @@ def get_payout_account(db: Session, seller: User) -> Optional[SellerPayoutAccoun
     return _seller_account(db, seller.id)
 
 
+def get_seller_info(db: Session, buyer: User, transaction_id: int) -> tuple[Optional[SellerPayoutAccount], User]:
+    tx = db.get(Transaction, transaction_id)
+    if tx is None:
+        raise HTTPException(status_code=404, detail="대상을 찾을 수 없습니다")
+    if tx.buyer_id != buyer.id:
+        raise HTTPException(status_code=403, detail="구매자만 볼 수 있습니다")
+    return _seller_account(db, tx.seller_id), tx.seller
+
+
 def save_payout_account(db: Session, seller: User, values: dict) -> SellerPayoutAccount:
     """values는 PayoutAccountUpdate 필드. 사업자등록번호는 users.business_number에 저장한다."""
     values = dict(values)
     account_number, business_number = values.pop("account_number"), values.pop("business_number")
     if values["business_type"] == m.INDIVIDUAL:
-        values["company_name"] = values["representative_name"] = None
+        values["company_name"] = values["representative_name"] = values["business_address"] = None
     else:
         try:
             seller.business_number = validate_korean_business_number(business_number).replace("-", "")

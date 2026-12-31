@@ -13,12 +13,14 @@ import {
 } from "@repo/core";
 
 // 리졸버가 정규화한 kind → 웹 라우트 (웹은 모바일과 달리 커뮤니티 상세가 있다)
-const TARGET_ROUTES: Record<NotificationTarget["kind"], string> = {
+const TARGET_ROUTES: Record<Exclude<NotificationTarget["kind"], "payoutAccount">, string> = {
   chat: "/chat",
   material: "/material",
   post: "/community",
   triage: "/triage",
   wanted: "/wanted",
+  payment: "/payments",
+  checkout: "/payments/checkout",
 };
 
 const NOTIFICATION_ICONS: Record<string, string> = {
@@ -82,7 +84,9 @@ function NotificationsContent() {
     // 별칭·대소문자·빈 id 판단은 공용 리졸버가 한다 (푸시 탭과 같은 규칙).
     const target = resolveNotificationTarget(notification);
     if (target) {
-      router.push(`${TARGET_ROUTES[target.kind]}/${target.id}`);
+      router.push(
+        target.kind === "payoutAccount" ? "/profile/payout" : `${TARGET_ROUTES[target.kind]}/${target.id}`
+      );
     }
   };
 

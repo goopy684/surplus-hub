@@ -103,10 +103,11 @@ class TossPaymentsProvider:
     def confirm(self, *, payment_key: str, order_id: str, amount: int) -> PGApproval:
         if self._sandbox():
             return self._sandbox_approval(payment_key)
-        # 멱등키: 타임아웃 뒤 재시도해도 이중 승인되지 않는다
+        # 멱등키: 타임아웃 뒤 재시도해도 이중 승인되지 않는다. 실패한 결제를 같은 주문으로 다시 시도하면
+        # paymentKey가 새로 나오므로, 앞선 실패 응답이 되돌아오지 않게 paymentKey로 구분한다
         data = self._post(
             "/confirm", {"paymentKey": payment_key, "orderId": order_id, "amount": amount},
-            idempotency_key=f"confirm-{order_id}",
+            idempotency_key=f"confirm-{payment_key}",
         )
         approval = parse_approval(data)
         if approval.status not in (DONE, WAITING_FOR_DEPOSIT) or data.get("totalAmount") != amount:

@@ -69,6 +69,7 @@ class PayoutAccountUpdate(_Camel):
     business_number: Optional[str] = Field(None, max_length=20)
     company_name: Optional[str] = Field(None, max_length=100)
     representative_name: Optional[str] = Field(None, max_length=100)
+    business_address: Optional[str] = Field(None, max_length=200)
     phone: PhoneNumber
     bank_code: BankCode
     account_number: AccountNumber
@@ -77,9 +78,9 @@ class PayoutAccountUpdate(_Camel):
     @model_validator(mode="after")
     def _business_fields(self):
         if self.business_type != "INDIVIDUAL" and not (
-            self.business_number and self.company_name and self.representative_name
+            self.business_number and self.company_name and self.representative_name and self.business_address
         ):
-            raise ValueError("사업자는 사업자등록번호, 상호, 대표자명이 필요합니다")
+            raise ValueError("사업자는 사업자등록번호, 상호, 대표자명, 사업장 주소가 필요합니다")
         return self
 
 
@@ -129,12 +130,25 @@ class PayoutAccountOut(_Camel):
     business_number: Optional[str] = None
     company_name: Optional[str]
     representative_name: Optional[str]
+    business_address: Optional[str]
     phone: str
     bank_code: str
     bank_name: str
     account_last4: str
     holder_name: str
     updated_at: Optional[datetime]
+
+
+class SellerInfoOut(_Camel):
+    """결제 전에 구매자에게 보여줄 판매자 정보. 개인 판매자의 신원 정보는 넣지 않는다."""
+
+    registered: bool
+    business_type: Optional[str] = None
+    company_name: Optional[str] = None
+    representative_name: Optional[str] = None
+    business_number: Optional[str] = None
+    business_address: Optional[str] = None
+    phone: Optional[str] = None
 
 
 class PaymentOut(_Camel):

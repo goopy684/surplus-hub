@@ -6,6 +6,7 @@ jest.mock('@repo/core', () => ({
   ...jest.requireActual('@repo/core'),
   useCurrentUser: jest.fn(),
   useUserStats: jest.fn(),
+  usePaymentConfig: () => ({ data: undefined }),
 }))
 
 beforeEach(() => {

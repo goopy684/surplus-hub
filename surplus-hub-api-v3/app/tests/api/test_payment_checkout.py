@@ -64,11 +64,13 @@ def notified(d: Deal, user: User) -> list[str]:
     ("prod", "sandbox", {}, False),
     ("prod", "sandbox", {"ALLOW_SANDBOX_PAYMENTS": True}, True),
     ("prod", "production", {"TOSS_SECRET_KEY": "sk"}, False),  # 결제창을 열 키가 없다
-    ("prod", "production", {"TOSS_SECRET_KEY": "sk", "TOSS_CLIENT_KEY": "ck"}, True),
+    ("prod", "production", {"TOSS_SECRET_KEY": "sk", "TOSS_CLIENT_KEY": "ck", "TOSS_WEBHOOK_SECRET": "wh"}, True),
+    # 웹훅 비밀 키가 없으면 가상계좌 입금을 알 수 없다
+    ("prod", "production", {"TOSS_SECRET_KEY": "sk", "TOSS_CLIENT_KEY": "ck"}, False),
 ])
 def test_config_tells_client_whether_to_show_checkout(client, env, mode, keys, enabled):
     values = {
-        "ALLOW_SANDBOX_PAYMENTS": False, "TOSS_SECRET_KEY": None, "TOSS_CLIENT_KEY": None,
+        "ALLOW_SANDBOX_PAYMENTS": False, "TOSS_SECRET_KEY": None, "TOSS_CLIENT_KEY": None, "TOSS_WEBHOOK_SECRET": None,
         **keys, "APP_ENV": env, "PG_MODE": mode,
     }
     with patch.multiple(settings, **values):
@@ -329,12 +331,12 @@ def test_auto_confirm_loop_survives_errors_and_stops():
 
 BUSINESS = {
     "businessType": "INDIVIDUAL_BUSINESS", "businessNumber": "120-88-00767",
-    "companyName": "반월철강", "representativeName": "김판매",
+    "companyName": "반월철강", "representativeName": "김판매", "businessAddress": "경기 안산시 단원구 1",
 }
 
 
 def test_payout_account_is_masked_and_encrypted(client, db, deal):
-    d = deal()
+    d = deal(registered=False)
     assert client.get(f"{PAY}/payout-account", headers=d.seller_h).json()["data"] is None
     data = register_account(client, d.seller_h).json()["data"]
     assert (data["bankName"], data["accountLast4"], data["phone"]) == ("신한은행", "6789", "01012345678")
@@ -356,18 +358,47 @@ def test_payout_account_is_masked_and_encrypted(client, db, deal):
     ({**BUSINESS, "businessNumber": "120-88-00768"}, 400),  # 체크섬 오류
 ])
 def test_payout_account_validation(client, deal, over, status):
-    d = deal()
+    d = deal(registered=False)
     assert register_account(client, d.seller_h, **over).status_code == status
     assert client.get(f"{PAY}/payout-account", headers=d.seller_h).json()["data"] is None
 
 
-def test_verify_business_stores_number(client, db, deal):
+def test_checkout_waits_for_seller_registration_and_shows_business_seller(client, deal):
+    d = deal(registered=False)
+
+    def info(headers):
+        return client.get(f"{PAY}/seller-info", params={"transactionId": d.tx_id}, headers=headers)
+
+    assert info(d.buyer_h).json()["data"]["registered"] is False
+    assert d.prepare().status_code == 409
+    register_account(client, d.seller_h)
+    assert info(d.buyer_h).json()["data"] == {
+        "registered": True, "businessType": "INDIVIDUAL", "companyName": None, "representativeName": None,
+        "businessNumber": None, "businessAddress": None, "phone": None,  # 개인 판매자의 연락처는 숨긴다
+    }
+    register_account(client, d.seller_h, **BUSINESS)
+    data = info(d.buyer_h).json()["data"]
+    assert (data["companyName"], data["businessNumber"], data["phone"]) == ("반월철강", "1208800767", "01012345678")
+    assert data["businessAddress"] and "accountLast4" not in data
+    assert info(d.seller_h).status_code == 403
+    assert d.prepare().status_code == 200
+
+
+@pytest.mark.parametrize("enabled,price,reference", [
+    (True, 1000, "transaction"), (False, 1000, "material"), (True, 0, "material"),
+])
+def test_seller_confirm_notification_opens_checkout_when_payable(client, deal, enabled, price, reference):
     d = deal()
-    assert client.post(
-        "/api/v1/users/me/verify-business", headers=d.seller_h, json={"businessNumber": "120-88-00767"},
-    ).status_code == 200
-    db.expire_all()
-    assert db.get(User, d.seller.id).business_number == "1208800767"
+    tx = d.db.get(Transaction, d.tx_id)
+    tx.status, tx.price = "PENDING", price
+    d.db.commit()
+    with patch.multiple(settings, APP_ENV="test" if enabled else "prod", ALLOW_SANDBOX_PAYMENTS=False):
+        assert client.patch(f"/api/v1/transactions/{d.tx_id}/confirm", headers=d.seller_h).status_code == 200
+    d.db.expire_all()
+    sent = d.db.query(Notification).filter_by(user_id=d.buyer.id).order_by(Notification.id.desc()).first()
+    expected_id = d.tx_id if reference == "transaction" else tx.material_id
+    assert (sent.reference_type, sent.reference_id) == (reference, expected_id)
+    assert ("안전결제" in sent.body) == (reference == "transaction")
 
 
 def test_pii_key_required_outside_local(client, deal):
@@ -404,8 +435,10 @@ def _payout_event(client, ref, status, **over):
     }})
 
 
-def test_payout_requires_account_and_provider(client, deal, admin_headers):
+def test_payout_requires_account_and_provider(client, db, deal, admin_headers):
     d = deal().confirmed()
+    db.query(SellerPayoutAccount).filter_by(user_id=d.seller.id).delete()  # 결제 뒤에 계좌가 없어진 경우
+    db.commit()
     client.post(f"{ADMIN}/settlements/aggregate", headers=admin_headers)
     sid = d.row.settlement_id
     assert client.get(f"{ADMIN}/settlements/{sid}", headers=admin_headers).json()["data"][

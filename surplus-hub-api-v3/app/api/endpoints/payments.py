@@ -13,7 +13,7 @@ from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.payment import (
     PaymentCancel, PaymentConfigOut, PaymentConfirm, PaymentDeliver, PaymentDispute, PaymentPrepare,
-    PayoutAccountOut, PayoutAccountUpdate, RefundAccountUpdate, TaxInvoiceOut, payment_out,
+    PayoutAccountOut, PayoutAccountUpdate, RefundAccountUpdate, SellerInfoOut, TaxInvoiceOut, payment_out,
 )
 from app.services import payment_service
 from app.services.pg_provider import pg_provider
@@ -147,6 +147,26 @@ def put_payout_account(
     return _payout_account_out(
         payment_service.save_payout_account(db, current_user, body.model_dump()), current_user,
     )
+
+
+@router.get("/seller-info", summary="Seller identity to show before checkout (buyer)")
+def get_seller_info(
+    transaction_id: int = Query(alias="transactionId"),
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_active_user),
+) -> Any:
+    account, seller = payment_service.get_seller_info(db, current_user, transaction_id)
+    if account is None:
+        info = SellerInfoOut(registered=False)
+    elif account.business_type == "INDIVIDUAL":
+        info = SellerInfoOut(registered=True, business_type=account.business_type)
+    else:
+        info = SellerInfoOut(
+            registered=True, business_type=account.business_type, company_name=account.company_name,
+            representative_name=account.representative_name, business_number=seller.business_number,
+            business_address=account.business_address, phone=account.phone,
+        )
+    return {"status": "success", "data": info}
 
 
 @router.get("/mine", summary="List My Payments (as buyer or seller)")

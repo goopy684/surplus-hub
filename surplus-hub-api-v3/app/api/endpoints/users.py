@@ -176,7 +176,6 @@ def verify_business(
 
     already_verified = (current_user.trust_level or 0) >= 80
     current_user.trust_level = max(current_user.trust_level or 1, 85)
-    current_user.business_number = formatted_number.replace("-", "")  # 정산·세금계산서에 쓴다
     if not already_verified:
         current_user.manner_temperature = round(
             min(99.0, (current_user.manner_temperature or 36.5) + 1.5), 1

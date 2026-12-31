@@ -64,6 +64,7 @@ def upgrade() -> None:
         sa.Column('business_type', sa.String(30), nullable=False),
         sa.Column('company_name', sa.String(100), nullable=True),
         sa.Column('representative_name', sa.String(100), nullable=True),
+        sa.Column('business_address', sa.String(200), nullable=True),
         sa.Column('phone', sa.String(20), nullable=False),
         sa.Column('bank_code', sa.String(3), nullable=False),
         sa.Column('account_number_enc', sa.Text(), nullable=False),

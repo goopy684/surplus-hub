@@ -13,6 +13,7 @@ jest.mock('@repo/core', () => ({
   useChatMessages: () => ({ data: { data: [] }, isLoading: false }),
   useChatRoomDetail: jest.fn(),
   useCurrentUser: jest.fn(),
+  usePaymentConfig: () => ({ data: undefined }),
   useSendMessage: () => ({ mutate: jest.fn() }),
   useChatWebSocket: () => ({
     isConnected: false, sendTextMessage: jest.fn(), sendReadReceipt: jest.fn(), sendTyping: jest.fn(), typingUser: null,

@@ -62,6 +62,7 @@ class SellerPayoutAccount(Base):
     business_type = Column(String(30), nullable=False)
     company_name = Column(String(100), nullable=True)
     representative_name = Column(String(100), nullable=True)
+    business_address = Column(String(200), nullable=True)  # 전자상거래법 제20조: 결제 전에 구매자에게 보여준다
     phone = Column(String(20), nullable=False)  # 지급대행 셀러 등록·본인인증에 필요
     bank_code = Column(String(3), nullable=False)
     account_number_enc = Column(Text, nullable=False)

@@ -53,10 +53,12 @@ def _user(db) -> tuple[User, dict]:
 class Deal:
     """거래 1건과 그 결제를 원하는 상태까지 API로 진행시킨다."""
 
-    def __init__(self, client, db, price=10_000, status="CONFIRMED", seller=None):
+    def __init__(self, client, db, price=10_000, status="CONFIRMED", seller=None, registered=True):
         self.client, self.db, self.price = client, db, price
         self.seller, self.seller_h = seller or _user(db)
         self.buyer, self.buyer_h = _user(db)
+        if registered and not db.query(SellerPayoutAccount).filter_by(user_id=self.seller.id).count():
+            assert register_account(client, self.seller_h).status_code == 200
         material = Material(
             title="H빔", description="d", price=price, seller_id=self.seller.id, category="건축자재",
             location_address="서울", location_lat=37.5, location_lng=127.0, status="ACTIVE",
