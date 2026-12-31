@@ -5,6 +5,7 @@ import {
   formatBusinessNumber,
   isValidAccountNumber,
   isValidPhone,
+  payoutAccountState,
   usePayoutAccount,
   useSavePayoutAccount,
   type PayoutAccount,
@@ -20,6 +21,23 @@ const BUSINESS_FIELDS = [
   { key: "representativeName", label: "대표자명", max: 100 },
   { key: "businessAddress", label: "사업장 주소", max: 200 },
 ] as const;
+
+function CurrentAccount({ account }: { account: PayoutAccount }) {
+  const state = payoutAccountState(account);
+  return (
+    <Card>
+      <CardTitle>등록한 계좌</CardTitle>
+      <Row label={account.bankName} value={`****${account.accountLast4}`} />
+      <Row label="예금주" value={account.holderName} />
+      <Row label="판매자 유형" value={BUSINESS_TYPE_LABELS[account.businessType]} />
+      {account.businessNumber ? <Row label="사업자등록번호" value={formatBusinessNumber(account.businessNumber)} /> : null}
+      {state ? <Row label="정산 상태" value={state.label} /> : null}
+      {state?.guide ? (
+        <Text className="mt-3 rounded-field bg-field px-3 py-2.5 text-sm leading-[21px] text-ink">{state.guide}</Text>
+      ) : null}
+    </Card>
+  );
+}
 
 function PayoutForm({ account }: { account: PayoutAccount | null }) {
   const save = useSavePayoutAccount();
@@ -105,15 +123,7 @@ export default function PayoutAccountScreen() {
           </Notice>
         ) : (
           <>
-            {data ? (
-              <Card>
-                <CardTitle>등록한 계좌</CardTitle>
-                <Row label={data.bankName} value={`****${data.accountLast4}`} />
-                <Row label="예금주" value={data.holderName} />
-                <Row label="판매자 유형" value={BUSINESS_TYPE_LABELS[data.businessType]} />
-                {data.businessNumber ? <Row label="사업자등록번호" value={formatBusinessNumber(data.businessNumber)} /> : null}
-              </Card>
-            ) : null}
+            {data ? <CurrentAccount account={data} /> : null}
             <PayoutForm account={data} />
           </>
         )}

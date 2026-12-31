@@ -8,6 +8,7 @@ import {
   paymentRole,
   paymentStatusLabel,
   paymentTimeline,
+  payoutAccountState,
   resolveNotificationTarget,
   sandboxPaymentKey,
   sellerInfoRows,
@@ -52,6 +53,20 @@ describe("안전결제 공용 규칙", () => {
       expect(allowed(status, "buyer", { method: "VIRTUAL_ACCOUNT" })).toEqual([]);
       expect(allowed(status, "seller")).toEqual([]);
     }
+  });
+
+  it("정산 계좌 상태와 판매자가 할 일을 알려준다", () => {
+    expect(payoutAccountState({})).toBeNull();
+    expect(payoutAccountState({ providerStatus: null, providerError: null })).toBeNull();
+    for (const providerStatus of ["APPROVED", "PARTIALLY_APPROVED"] as const) {
+      expect(payoutAccountState({ providerStatus })).toEqual({ label: "정산 가능" });
+    }
+    expect(payoutAccountState({ providerStatus: "APPROVAL_REQUIRED" })?.guide).toContain("본인인증");
+    expect(payoutAccountState({ providerStatus: "KYC_REQUIRED" })?.guide).toContain("고객확인");
+    // 예전 상태가 남아 있어도 실패를 먼저 알린다
+    expect(payoutAccountState({ providerStatus: "APPROVED", providerError: "예금주가 다릅니다." })).toEqual({
+      label: "계좌 확인 실패", guide: "예금주가 다릅니다. 입력한 정보를 확인하고 다시 저장해 주세요.",
+    });
   });
 
   it("거래 당사자가 아니면 아무 동작도 없다", () => {

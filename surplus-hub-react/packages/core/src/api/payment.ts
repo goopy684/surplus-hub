@@ -50,6 +50,12 @@ export const processSettlement = async (id: number): Promise<Settlement> => {
   return unwrapApiData<Settlement>(response.data);
 };
 
+/** 지급 중인 정산의 결과를 지급대행에 다시 확인한다 */
+export const syncSettlement = async (id: number): Promise<Settlement> => {
+  const response = await apiClient.post(`/api/v1/admin/settlements/${id}/sync`);
+  return unwrapApiData<Settlement>(response.data);
+};
+
 export const fetchCommissionSettings = async (): Promise<CommissionSettings> => {
   const response = await apiClient.get("/api/v1/admin/commission/settings");
   return unwrapApiData<CommissionSettings>(response.data);

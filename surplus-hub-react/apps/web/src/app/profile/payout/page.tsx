@@ -5,6 +5,7 @@ import {
   BUSINESS_TYPE_LABELS,
   formatBusinessNumber,
   isValidPhone,
+  payoutAccountState,
   usePayoutAccount,
   useSavePayoutAccount,
   type PayoutAccount,
@@ -26,6 +27,7 @@ const BUSINESS_FIELDS = [
 ] as const;
 
 function CurrentAccount({ account }: { account: PayoutAccount }) {
+  const state = payoutAccountState(account);
   return (
     <section className={CARD}>
       <h2 className="text-base font-bold text-foreground">등록한 계좌</h2>
@@ -34,7 +36,13 @@ function CurrentAccount({ account }: { account: PayoutAccount }) {
         <Row label="예금주">{account.holderName}</Row>
         <Row label="판매자 유형">{BUSINESS_TYPE_LABELS[account.businessType]}</Row>
         {account.businessNumber && <Row label="사업자등록번호"><span className="tabular">{formatBusinessNumber(account.businessNumber)}</span></Row>}
+        {state && <Row label="정산 상태">{state.label}</Row>}
       </dl>
+      {state?.guide && (
+        <p className="mt-3 rounded-field bg-field px-3 py-2.5 text-sm leading-relaxed text-foreground">
+          {state.guide}
+        </p>
+      )}
     </section>
   );
 }

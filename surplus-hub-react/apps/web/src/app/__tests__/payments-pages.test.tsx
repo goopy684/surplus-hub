@@ -6,12 +6,13 @@ import PaymentFailPage from "../payments/checkout/[transactionId]/fail/page";
 import PaymentDetailPage from "../payments/[id]/page";
 import PaymentSuccessPage from "../payments/success/page";
 import AppReturnPage from "../payments/app/return/page";
+import PayoutAccountPage from "../profile/payout/page";
 import { requestTossPayment } from "../../utils/tossPayment";
 
 const HOOKS = [
   "useCancelPayment", "useConfirmPayment", "useConfirmPurchase", "useCurrentUser", "useDeliverPayment",
   "useOpenPaymentDispute", "usePayment", "usePaymentConfig", "usePayoutAccount", "usePreparePayment", "useSellerInfo",
-  "useSetRefundAccount", "useSimulateSandboxDeposit", "useTransactionDetail",
+  "useSavePayoutAccount", "useSetRefundAccount", "useSimulateSandboxDeposit", "useTransactionDetail",
 ] as const;
 type Hook = (typeof HOOKS)[number];
 
@@ -21,7 +22,7 @@ jest.mock("@repo/core", () => ({
     [
       "useCancelPayment", "useConfirmPayment", "useConfirmPurchase", "useCurrentUser", "useDeliverPayment",
       "useOpenPaymentDispute", "usePayment", "usePaymentConfig", "usePayoutAccount", "usePreparePayment", "useSellerInfo",
-      "useSetRefundAccount", "useSimulateSandboxDeposit", "useTransactionDetail",
+      "useSavePayoutAccount", "useSetRefundAccount", "useSimulateSandboxDeposit", "useTransactionDetail",
     ].map((name) => [name, jest.fn()])
   ),
 }));
@@ -233,6 +234,21 @@ describe("결제 상세", () => {
     mocked.usePayoutAccount.mockReturnValue(query(null));
     detail({}, "2");
     expect(screen.getByRole("link", { name: "정산 계좌 등록" })).toHaveAttribute("href", "/profile/payout");
+  });
+
+  it("정산 계좌 화면은 판매자가 할 일을 알려준다", () => {
+    mocked.useSavePayoutAccount.mockReturnValue(mutation());
+    const account = { bankName: "신한은행", accountLast4: "6789", holderName: "김판매", businessType: "INDIVIDUAL", phone: "" };
+    const show = (over: object) => {
+      mocked.usePayoutAccount.mockReturnValue(query({ ...account, ...over }));
+      return render(<PayoutAccountPage />);
+    };
+    const { unmount } = show({ providerStatus: "APPROVAL_REQUIRED" });
+    expect(screen.getByText("본인인증 필요")).toBeInTheDocument();
+    expect(screen.getByText(/본인인증을 마치면/)).toBeInTheDocument();
+    unmount();
+    show({ providerStatus: null });
+    expect(screen.queryByText("정산 상태")).not.toBeInTheDocument();
   });
 
   it("입금된 가상계좌는 환불 계좌를 받은 뒤에 취소한다", async () => {

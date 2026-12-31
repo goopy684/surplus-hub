@@ -5,6 +5,7 @@ import type {
   PaymentConfig,
   PaymentMethod,
   PaymentStatus,
+  PayoutAccount,
   SellerBusinessType,
   SellerInfo,
   SettlementStatus,
@@ -77,6 +78,39 @@ export const BUSINESS_TYPE_LABELS: Record<SellerBusinessType, string> = {
   INDIVIDUAL: "개인",
   INDIVIDUAL_BUSINESS: "개인사업자",
   CORPORATE: "법인사업자",
+};
+
+export interface PayoutAccountState {
+  label: string;
+  /** 판매자가 할 일이 있을 때만 있다 */
+  guide?: string;
+}
+
+/** 정산금을 받을 수 있는 계좌인지 판매자에게 알려줄 말. 지급대행을 켜기 전에는 알릴 것이 없다. */
+export const payoutAccountState = ({
+  providerStatus,
+  providerError,
+}: Pick<PayoutAccount, "providerStatus" | "providerError">): PayoutAccountState | null => {
+  if (providerError) {
+    return { label: "계좌 확인 실패", guide: `${providerError} 입력한 정보를 확인하고 다시 저장해 주세요.` };
+  }
+  switch (providerStatus) {
+    case "APPROVED":
+    case "PARTIALLY_APPROVED":
+      return { label: "정산 가능" };
+    case "APPROVAL_REQUIRED":
+      return {
+        label: "본인인증 필요",
+        guide: "토스페이먼츠가 휴대전화로 보낸 안내에 따라 본인인증을 마치면 정산금을 받을 수 있습니다.",
+      };
+    case "KYC_REQUIRED":
+      return {
+        label: "고객확인 필요",
+        guide: "토스페이먼츠가 보낸 안내에 따라 고객확인을 마치면 정산금을 받을 수 있습니다.",
+      };
+    default:
+      return null;
+  }
 };
 
 /** 전자상거래법 제20조에 따라 결제 전에 보여줄 사업자 판매자 정보 */
