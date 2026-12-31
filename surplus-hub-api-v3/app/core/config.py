@@ -153,16 +153,6 @@ class Settings(BaseSettings):
         return not on_railway and self.APP_ENV.lower() in ("local", "test")
 
     @property
-    def payments_enabled(self) -> bool:
-        """구매자에게 결제를 열어도 되는가. sandbox는 local/test이거나 명시적으로 허용했을 때만 연다."""
-        if self.PG_MODE == "sandbox":
-            return self.is_local_runtime or self.ALLOW_SANDBOX_PAYMENTS
-        # 웹훅 비밀 키가 없으면 가상계좌 입금을 알 수 없으므로 셋이 모두 있어야 연다
-        return self.PG_MODE == "production" and bool(
-            self.TOSS_SECRET_KEY and self.TOSS_CLIENT_KEY and self.TOSS_WEBHOOK_SECRET
-        )
-
-    @property
     def payments_limited(self) -> bool:
         """일부 판매자나 금액에만 결제를 열었는가 (소액 파일럿)."""
         return bool(self.PAYMENT_SELLER_IDS) or self.PAYMENT_MAX_AMOUNT > 0
@@ -173,6 +163,16 @@ class Settings(BaseSettings):
             self.payments_enabled and price > 0
             and (not self.PAYMENT_SELLER_IDS or seller_id in self.PAYMENT_SELLER_IDS)
             and (self.PAYMENT_MAX_AMOUNT <= 0 or price <= self.PAYMENT_MAX_AMOUNT)
+        )
+
+    @property
+    def payments_enabled(self) -> bool:
+        """구매자에게 결제를 열어도 되는가. sandbox는 local/test이거나 명시적으로 허용했을 때만 연다."""
+        if self.PG_MODE == "sandbox":
+            return self.is_local_runtime or self.ALLOW_SANDBOX_PAYMENTS
+        # 웹훅 비밀 키가 없으면 가상계좌 입금을 알 수 없으므로 셋이 모두 있어야 연다
+        return self.PG_MODE == "production" and bool(
+            self.TOSS_SECRET_KEY and self.TOSS_CLIENT_KEY and self.TOSS_WEBHOOK_SECRET
         )
 
     @property
