@@ -112,6 +112,7 @@ class PaymentConfigOut(_Camel):
     """결제 화면이 무엇을 보여줄지 정하는 공개 설정. 비밀 값은 넣지 않는다."""
 
     enabled: bool
+    limited: bool  # 일부 거래에만 열었다. 거래마다 쓸 수 있는지는 거래의 paymentAvailable로 안다
     mode: str
     client_key: Optional[str]
     methods: list[str]

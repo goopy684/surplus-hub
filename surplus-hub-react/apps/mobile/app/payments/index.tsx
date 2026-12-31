@@ -9,6 +9,7 @@ import {
   useCompleteTransaction,
   useConfirmTransaction,
   useMyTransactions,
+  needsPayoutAccount,
   usePaymentConfig,
   usePayoutAccount,
   type PaymentRole,
@@ -122,7 +123,7 @@ export default function TransactionsScreen() {
           </View>
           {enabled && role === "seller" ? (
             <>
-              <PayoutAccountBanner />
+              {needsPayoutAccount(config, data?.data ?? []) ? <PayoutAccountBanner /> : null}
               <Button label="정산 계좌 관리" onPress={() => router.push("/payments/payout")} />
             </>
           ) : null}

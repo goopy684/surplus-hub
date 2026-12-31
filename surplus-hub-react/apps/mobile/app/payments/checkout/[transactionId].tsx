@@ -161,7 +161,7 @@ function CheckoutContent({ transactionId }: { transactionId: number }) {
       </Notice>
     );
   }
-  const { payment, status, price } = tx.data;
+  const { payment, paymentAvailable, status, price } = tx.data;
   if (me && !isBuyer) return <Notice title="구매자만 결제할 수 있습니다." />;
   if (payment && (isPaymentInProgress(payment.status) || ["CONFIRMED", "SETTLED"].includes(payment.status))) {
     return (
@@ -170,7 +170,7 @@ function CheckoutContent({ transactionId }: { transactionId: number }) {
       </Notice>
     );
   }
-  if (!config.data.enabled) return <Notice title="안전결제를 준비하고 있습니다." />;
+  if (!config.data.enabled || paymentAvailable === false) return <Notice title="안전결제를 준비하고 있습니다." />;
   if (status === "PENDING") {
     return <Notice title="판매자의 확인을 기다리고 있습니다." body="판매자가 거래를 확인하면 결제할 수 있습니다." />;
   }

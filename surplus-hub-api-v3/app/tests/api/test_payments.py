@@ -365,6 +365,7 @@ def test_payments_open_when_guard_does_not_apply(deal, env, mode, allow):
     d = deal()
     with patch.object(settings, "APP_ENV", env), patch.object(settings, "PG_MODE", mode), \
             patch.object(settings, "ALLOW_SANDBOX_PAYMENTS", allow), \
+            patch.multiple(settings, TOSS_SECRET_KEY="sk", TOSS_CLIENT_KEY="ck", TOSS_WEBHOOK_SECRET=SECRET), \
             patch.object(pg_provider, "confirm", return_value=PGApproval("DONE", "TRANSFER")), \
             patch.object(pg_provider, "cancel"):
         assert d.held().cancel().json()["data"]["status"] == "REFUNDED"
