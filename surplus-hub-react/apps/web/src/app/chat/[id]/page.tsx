@@ -4,6 +4,7 @@ import {
   useChatMessages,
   useChatRoomDetail,
   useCurrentUser,
+  usePaymentConfig,
   useSendMessage,
   useChatWebSocket,
   getChatSuggestions,
@@ -47,6 +48,7 @@ function ChatRoomContent({ params }: { params: { id: string } }) {
   const room = roomQuery?.data ?? null;
   const { data: currentUser } = useCurrentUser();
   const { mutate: sendMessage } = useSendMessage();
+  const { data: paymentConfig } = usePaymentConfig();
   const [message, setMessage] = useState("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -394,7 +396,10 @@ function ChatRoomContent({ params }: { params: { id: string } }) {
             <div className="flex-1">
               <h3 className="text-destructive font-bold text-sm mb-1">안전거래 알림</h3>
               <p className="text-destructive/80 text-xs">
-                외부 계좌 입금은 사기 피해 위험이 있습니다. 앱 내 안전결제를 이용해주세요.
+                외부 계좌 입금은 사기 피해 위험이 있습니다.{" "}
+                {paymentConfig?.enabled
+                  ? "앱 내 안전결제를 이용해주세요."
+                  : "송금하기 전에 직접 만나 자재를 확인해주세요."}
               </p>
             </div>
             <button

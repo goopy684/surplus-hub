@@ -1,8 +1,17 @@
-import { apiClient, unwrapApiData } from "./client";
+import { apiClient, unwrapApiData, unwrapApiMeta } from "./client";
 import {
   AdminPage,
+  BankAccountInput,
   CommissionSettings,
   CommissionSettingsUpdate,
+  DeliveryType,
+  DisputeResolution,
+  PaginationMeta,
+  Payment,
+  PaymentConfig,
+  PayoutAccount,
+  PayoutAccountInput,
+  SellerInfo,
   Settlement,
   SettlementStatus,
   SettlementSummary,
@@ -61,4 +70,92 @@ export const fetchTaxInvoices = async (
 export const issueTaxInvoice = async (body: TaxInvoiceIssueInput): Promise<TaxInvoice> => {
   const response = await apiClient.post("/api/v1/admin/tax-invoices/issue", body);
   return unwrapApiData<TaxInvoice>(response.data);
+};
+
+// ─── 구매자·판매자 결제 ──────────────────────────────────────────────────────
+
+const PAYMENTS = "/api/v1/payments";
+
+const paymentFrom = (body: unknown): Payment => unwrapApiData<Payment>(body);
+
+export const fetchPaymentConfig = async (): Promise<PaymentConfig> => {
+  const response = await apiClient.get(`${PAYMENTS}/config`);
+  return unwrapApiData<PaymentConfig>(response.data);
+};
+
+export interface MyPaymentsParams {
+  role?: "buyer" | "seller";
+  page?: number;
+  limit?: number;
+}
+
+export const fetchMyPayments = async (
+  params: MyPaymentsParams = {}
+): Promise<{ data: Payment[]; meta?: PaginationMeta }> => {
+  const response = await apiClient.get(`${PAYMENTS}/mine`, { params });
+  return { data: unwrapApiData<Payment[]>(response.data) ?? [], meta: unwrapApiMeta(response.data) };
+};
+
+export const fetchPayment = async (id: number): Promise<Payment> =>
+  paymentFrom((await apiClient.get(`${PAYMENTS}/${id}`)).data);
+
+export const fetchSellerInfo = async (transactionId: number): Promise<SellerInfo> => {
+  const response = await apiClient.get(`${PAYMENTS}/seller-info`, { params: { transactionId } });
+  return unwrapApiData<SellerInfo>(response.data);
+};
+
+export const preparePayment = async (body: { transactionId: number; amount: number }): Promise<Payment> =>
+  paymentFrom((await apiClient.post(`${PAYMENTS}/prepare`, body)).data);
+
+export const confirmPayment = async (body: {
+  orderId: string;
+  paymentKey: string;
+  amount: number;
+}): Promise<Payment> => paymentFrom((await apiClient.post(`${PAYMENTS}/confirm`, body)).data);
+
+export const cancelPayment = async (body: { orderId: string; reason: string }): Promise<Payment> =>
+  paymentFrom((await apiClient.post(`${PAYMENTS}/cancel`, body)).data);
+
+export const deliverPayment = async (id: number, deliveryType: DeliveryType): Promise<Payment> =>
+  paymentFrom((await apiClient.post(`${PAYMENTS}/${id}/deliver`, { deliveryType })).data);
+
+export const confirmPurchase = async (id: number): Promise<Payment> =>
+  paymentFrom((await apiClient.post(`${PAYMENTS}/${id}/confirm-purchase`)).data);
+
+export const openPaymentDispute = async (id: number, reason: string): Promise<Payment> =>
+  paymentFrom((await apiClient.post(`${PAYMENTS}/${id}/dispute`, { reason })).data);
+
+export const setRefundAccount = async (id: number, body: BankAccountInput): Promise<Payment> =>
+  paymentFrom((await apiClient.put(`${PAYMENTS}/${id}/refund-account`, body)).data);
+
+export const simulateSandboxDeposit = async (id: number): Promise<Payment> =>
+  paymentFrom((await apiClient.post(`${PAYMENTS}/${id}/sandbox-deposit`)).data);
+
+/** 아직 등록하지 않았으면 null */
+export const fetchPayoutAccount = async (): Promise<PayoutAccount | null> => {
+  const response = await apiClient.get(`${PAYMENTS}/payout-account`);
+  return unwrapApiData<PayoutAccount | null>(response.data);
+};
+
+export const savePayoutAccount = async (body: PayoutAccountInput): Promise<PayoutAccount> => {
+  const response = await apiClient.put(`${PAYMENTS}/payout-account`, body);
+  return unwrapApiData<PayoutAccount>(response.data);
+};
+
+// ─── 관리자 분쟁 ─────────────────────────────────────────────────────────────
+
+export const fetchPaymentDisputes = async (
+  params: { skip?: number; limit?: number } = {}
+): Promise<AdminPage<Payment>> => {
+  const response = await apiClient.get("/api/v1/admin/payments/disputes", { params });
+  return unwrapApiData<AdminPage<Payment>>(response.data);
+};
+
+export const resolvePaymentDispute = async (body: {
+  id: number;
+  resolution: DisputeResolution;
+  note?: string;
+}): Promise<Payment> => {
+  const { id, ...rest } = body;
+  return paymentFrom((await apiClient.post(`/api/v1/admin/payments/${id}/resolve-dispute`, rest)).data);
 };

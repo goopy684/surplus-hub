@@ -5,9 +5,11 @@ from sqlalchemy.orm import Session
 
 from app.api import deps
 from app.core.cache import invalidate_material_caches
+from app.core.config import settings
 from app.core.notify import notify
 from app.crud.crud_material import crud_material
 from app.crud.crud_transaction import crud_transaction
+from app.models.payment import Payment
 from app.models.review import Review
 from app.models.user import User
 from app.schemas.transaction import TransactionCreate
@@ -15,7 +17,15 @@ from app.schemas.transaction import TransactionCreate
 router = APIRouter()
 
 
-def _format_transaction(t, has_reviewed: bool = False):
+def _latest_payments(db: Session, transaction_ids: list[int]) -> dict[int, dict]:
+    """거래별 가장 최근 안전결제의 요약. 자세한 내용은 GET /payments/{id}가 준다."""
+    rows = db.query(Payment.transaction_id, Payment.id, Payment.status).filter(
+        Payment.transaction_id.in_(transaction_ids),
+    ).order_by(Payment.id)
+    return {tx_id: {"id": payment_id, "status": status} for tx_id, payment_id, status in rows}
+
+
+def _format_transaction(t, has_reviewed: bool = False, payment: Optional[dict] = None):
     return {
         "id": t.id,
         "materialId": t.material_id,
@@ -29,6 +39,7 @@ def _format_transaction(t, has_reviewed: bool = False):
         "status": t.status,
         "hasReviewed": bool(has_reviewed),
         "note": t.note,
+        "payment": payment,
         "createdAt": t.created_at.isoformat() if t.created_at else None,
         "confirmedAt": t.confirmed_at.isoformat() if t.confirmed_at else None,
         "completedAt": t.completed_at.isoformat() if t.completed_at else None,
@@ -112,12 +123,15 @@ def list_transactions(
         )
         reviewed_material_ids = {r[0] for r in rows if r[0] is not None}
 
+    payments = _latest_payments(db, [t.id for t in transactions])
     total_pages = (total + limit - 1) // limit if total > 0 else 0
 
     return {
         "status": "success",
         "data": [
-            _format_transaction(t, has_reviewed=(t.material_id in reviewed_material_ids))
+            _format_transaction(
+                t, has_reviewed=(t.material_id in reviewed_material_ids), payment=payments.get(t.id),
+            )
             for t in transactions
         ],
         "meta": {
@@ -153,7 +167,9 @@ def get_transaction(
         .first()
         is not None
     )
-    return {"status": "success", "data": _format_transaction(tx, has_reviewed=has_reviewed)}
+    return {"status": "success", "data": _format_transaction(
+        tx, has_reviewed=has_reviewed, payment=_latest_payments(db, [tx.id]).get(tx.id),
+    )}
 
 
 @router.patch(
@@ -182,15 +198,16 @@ def confirm_transaction(
         raise HTTPException(status_code=409, detail=str(e))
     invalidate_material_caches()
 
-    # Notify the buyer that the seller accepted
+    # Notify the buyer that the seller accepted. 안전결제가 열려 있으면 결제 화면으로 바로 보낸다
+    payable = settings.payments_enabled and tx.price > 0
     notify(
         db,
         user_id=tx.buyer_id,
         type="TRANSACTION",
         title="거래가 확정되었어요",
-        body=f"{current_user.name}님이 거래를 확정했습니다.",
-        reference_type="material",
-        reference_id=tx.material_id,
+        body=f"{current_user.name}님이 거래를 확정했습니다." + (" 이제 안전결제로 결제할 수 있어요." if payable else ""),
+        reference_type="transaction" if payable else "material",
+        reference_id=tx.id if payable else tx.material_id,
     )
 
     return {"status": "success", "data": _format_transaction(tx)}

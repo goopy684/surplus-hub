@@ -81,7 +81,10 @@ export default function MaterialDetailScreen() {
 
     try {
       await createTransaction({ material_id: Number(id), quantity });
-      Alert.alert("구매 요청 완료", "판매자가 확인하면 거래가 진행됩니다.");
+      Alert.alert("구매 요청 완료", "판매자가 확인하면 거래가 진행됩니다.", [
+        { text: "닫기", style: "cancel" },
+        { text: "거래 내역 보기", onPress: () => router.push("/payments") },
+      ]);
     } catch (error) {
       const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
       Alert.alert("구매 요청 실패", typeof detail === "string" ? detail : "잠시 후 다시 시도해 주세요.");

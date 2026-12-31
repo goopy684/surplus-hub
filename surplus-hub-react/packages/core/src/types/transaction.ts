@@ -1,4 +1,5 @@
 import { PaginationMeta } from "./material";
+import { PaymentStatus } from "./payment";
 
 export interface TransactionCreate {
   material_id: number;
@@ -23,6 +24,8 @@ export interface Transaction {
   createdAt: string;
   confirmedAt?: string;
   completedAt?: string;
+  /** 이 거래의 가장 최근 안전결제. 없으면 직거래로 진행 중이다. */
+  payment?: { id: number; status: PaymentStatus };
 }
 
 export interface TransactionResponse {

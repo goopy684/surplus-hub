@@ -59,6 +59,8 @@ export const notificationRoute = (
   | `/community/${string}`
   | `/triage/${string}`
   | `/wanted/${string}`
+  | `/payments/${string}`
+  | `/payments/checkout/${string}`
   | null => {
   const target = resolveNotificationTarget(input);
   if (target?.kind === "chat") return `/chat/${target.id}`;
@@ -66,6 +68,9 @@ export const notificationRoute = (
   if (target?.kind === "post") return `/community/${target.id}`;
   if (target?.kind === "triage") return `/triage/${target.id}`;
   if (target?.kind === "wanted") return `/wanted/${target.id}`;
+  if (target?.kind === "payment") return `/payments/${target.id}`;
+  if (target?.kind === "checkout") return `/payments/checkout/${target.id}`;
+  if (target?.kind === "payoutAccount") return "/payments/payout";
   return null;
 };
 

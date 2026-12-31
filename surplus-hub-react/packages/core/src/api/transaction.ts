@@ -1,6 +1,12 @@
 import { apiClient, unwrapApiData, unwrapApiMeta } from "./client";
-import { Transaction, TransactionCreate, TransactionResponse } from "../types";
+import { PaymentStatus, Transaction, TransactionCreate, TransactionResponse } from "../types";
 import { readRecord, readString, readNumber, normalizeIso } from "./utils";
+
+const mapPaymentRef = (raw: unknown): Transaction["payment"] => {
+  const ref = readRecord(raw);
+  const status = readString(ref.status);
+  return typeof ref.id === "number" && status ? { id: ref.id, status: status as PaymentStatus } : undefined;
+};
 
 const mapTransaction = (raw: unknown): Transaction => {
   const item = readRecord(raw);
@@ -21,6 +27,7 @@ const mapTransaction = (raw: unknown): Transaction => {
     createdAt: normalizeIso(item.createdAt ?? item.created_at),
     confirmedAt: readString(item.confirmedAt ?? item.confirmed_at),
     completedAt: readString(item.completedAt ?? item.completed_at),
+    payment: mapPaymentRef(item.payment),
   };
 };
 

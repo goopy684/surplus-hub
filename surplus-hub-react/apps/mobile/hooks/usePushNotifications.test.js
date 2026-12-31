@@ -120,6 +120,11 @@ assert.equal(notificationRoute({ referenceType: "wanted", referenceId: "12" }), 
 assert.equal(notificationRoute({ referenceType: " WANTED ", referenceId: 12 }), "/wanted/12");
 assert.equal(notificationRoute({ referenceType: "wanted", referenceId: "-1" }), null);
 
+// 안전결제 알림 → 결제 상세 / 결제 화면 / 정산 계좌.
+assert.equal(notificationRoute({ referenceType: "payment", referenceId: 5 }), "/payments/5");
+assert.equal(notificationRoute({ referenceType: "transaction", referenceId: 9 }), "/payments/checkout/9");
+assert.equal(notificationRoute({ referenceType: "settlement", referenceId: 3 }), "/payments/payout");
+
 // 리졸버가 거르는 값들.
 assert.equal(notificationRoute({ referenceType: "chat_room" }), null);
 assert.equal(notificationRoute({ referenceType: "chat_room", referenceId: "0" }), null);

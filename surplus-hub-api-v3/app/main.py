@@ -18,6 +18,7 @@ from app.api.api import api_router
 from app.api.endpoints import ws
 from app.db.database import database
 from app.db.session import engine
+from app.services import auto_confirm
 from app.admin_views import UserAdmin, MaterialAdmin, ChatRoomAdmin, PostAdmin
 
 # Ensure static directory exists
@@ -123,8 +124,12 @@ async def startup():
     except Exception:
         logger.warning("Embedding provider warm-up failed (will retry on first use)", exc_info=True)
 
+    app.state.auto_confirm_task = auto_confirm.start()
+
+
 @app.on_event("shutdown")
 async def shutdown():
+    await auto_confirm.stop(app.state.auto_confirm_task)
     await database.disconnect()
 
 # WebSocket routes (no /api/v1 prefix)

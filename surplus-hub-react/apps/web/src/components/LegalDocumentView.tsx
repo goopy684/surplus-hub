@@ -4,14 +4,17 @@
 // re-exports client-only hooks (useEffect-based), so importing it from a
 // Server Component (the page) would break the App Router build. Pages stay
 // Server Components (keeping `metadata`) and just render this with a `kind`.
-import { TERMS_OF_SERVICE, PRIVACY_POLICY, type LegalDocument } from "@repo/core";
+import { PRIVACY_POLICY, REFUND_POLICY, TERMS_OF_SERVICE, type LegalDocument } from "@repo/core";
 
-const DOCS: Record<"terms" | "privacy", LegalDocument> = {
+type LegalKind = "terms" | "privacy" | "refund";
+
+const DOCS: Record<LegalKind, LegalDocument> = {
   terms: TERMS_OF_SERVICE,
   privacy: PRIVACY_POLICY,
+  refund: REFUND_POLICY,
 };
 
-export function LegalDocumentView({ kind }: { kind: "terms" | "privacy" }) {
+export function LegalDocumentView({ kind }: { kind: LegalKind }) {
   const doc = DOCS[kind];
   return (
     <article className="mx-auto w-full max-w-3xl px-4 py-10">

@@ -1,17 +1,19 @@
 import json
-import os
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.api import deps
+from app.core.banks import bank_name
 from app.core.config import settings
-from app.models.payment import Payment, TaxInvoice
+from app.models.payment import Payment, SellerPayoutAccount, TaxInvoice
+from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.payment import (
-    PaymentCancel, PaymentConfirm, PaymentDeliver, PaymentDispute, PaymentOut, PaymentPrepare, TaxInvoiceOut,
+    PaymentCancel, PaymentConfigOut, PaymentConfirm, PaymentDeliver, PaymentDispute, PaymentPrepare,
+    PayoutAccountOut, PayoutAccountUpdate, RefundAccountUpdate, SellerInfoOut, TaxInvoiceOut, payment_out,
 )
 from app.services import payment_service
 from app.services.pg_provider import pg_provider
@@ -19,17 +21,17 @@ from app.services.pg_provider import pg_provider
 router = APIRouter()
 
 
-def _ok(payment: Payment) -> dict:
-    return {"status": "success", "data": PaymentOut.model_validate(payment)}
+def _ok(payment: Payment, viewer: User) -> dict:
+    return {"status": "success", "data": payment_out(payment, viewer_id=viewer.id)}
 
 
-def _page(query, order_by, schema, page: int, limit: int) -> dict:
+def _page(query, order_by, to_out, page: int, limit: int) -> dict:
     total = query.count()
     rows = query.order_by(order_by).offset((page - 1) * limit).limit(limit).all()
     total_pages = (total + limit - 1) // limit
     return {
         "status": "success",
-        "data": [schema.model_validate(r) for r in rows],
+        "data": [to_out(r) for r in rows],
         "meta": {
             "totalCount": total, "page": page, "limit": limit,
             "hasNextPage": page < total_pages, "totalPages": total_pages,
@@ -38,16 +40,8 @@ def _page(query, order_by, schema, page: int, limit: int) -> dict:
 
 
 def _block_sandbox_outside_local() -> None:
-    """운영 환경에서 과금 없는 sandbox 결제가 실제 결제처럼 처리되지 않게 막는다.
-
-    Railway가 넣어 주는 변수도 본다. APP_ENV를 빠뜨리면 기본값 local로 배포되기 때문이다.
-    """
-    on_railway = os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_ENVIRONMENT_NAME")
-    if (
-        (on_railway or settings.APP_ENV.lower() not in ("local", "test"))
-        and settings.PG_MODE == "sandbox"
-        and not settings.ALLOW_SANDBOX_PAYMENTS
-    ):
+    """운영 환경에서 과금 없는 sandbox 결제가 실제 결제처럼 처리되지 않게 막는다."""
+    if settings.PG_MODE == "sandbox" and not settings.payments_enabled:
         raise HTTPException(status_code=503, detail="Sandbox payments are disabled in non-local environments")
 
 
@@ -60,7 +54,7 @@ def prepare(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_active_user),
 ) -> Any:
-    return _ok(payment_service.prepare_payment(db, current_user, body.transaction_id, body.amount))
+    return _ok(payment_service.prepare_payment(db, current_user, body.transaction_id, body.amount), current_user)
 
 
 @router.post("/confirm", dependencies=_sandbox_guard, summary="Confirm Payment (buyer) — holds funds in escrow")
@@ -69,7 +63,9 @@ def confirm(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_active_user),
 ) -> Any:
-    return _ok(payment_service.confirm_payment(db, current_user, body.order_id, body.payment_key, body.amount))
+    return _ok(payment_service.confirm_payment(
+        db, current_user, body.order_id, body.payment_key, body.amount,
+    ), current_user)
 
 
 @router.post("/cancel", dependencies=_sandbox_guard, summary="Cancel or refund before delivery (buyer or ADMIN+)")
@@ -81,7 +77,7 @@ def cancel(
 ) -> Any:
     return _ok(payment_service.cancel_payment(
         db, current_user, deps.get_client_ip(request), body.order_id, body.reason,
-    ))
+    ), current_user)
 
 
 async def _raw_body(request: Request) -> bytes:
@@ -107,10 +103,72 @@ def toss_webhook(
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid webhook payload")
     payment = payment_service.handle_toss_webhook(db, payload)
-    return {"status": "success", "data": {"paymentStatus": payment.status}}
+    return {"status": "success", "data": {"paymentStatus": payment.status if payment else None}}
 
 
 # 정적 경로는 /{payment_id}보다 먼저 선언해야 한다
+@router.get("/config", summary="Public checkout configuration")
+def get_config(db: Session = Depends(deps.get_db)) -> Any:
+    enabled, commission = settings.payments_enabled, payment_service.get_commission_setting(db)
+    return {"status": "success", "data": PaymentConfigOut(
+        enabled=enabled, mode=settings.PG_MODE,
+        client_key=settings.TOSS_CLIENT_KEY if enabled and settings.PG_MODE == "production" else None,
+        methods=list(settings.PAYMENT_METHODS),
+        direct_auto_confirm_days=commission.direct_auto_confirm_days,
+        delivery_auto_confirm_days=commission.delivery_auto_confirm_days,
+    )}
+
+
+def _payout_account_out(account: Optional[SellerPayoutAccount], seller: User) -> dict:
+    if account is None:
+        return {"status": "success", "data": None}
+    # 은행 이름·사업자번호는 다른 곳에서 오는 값이라 검증 전에 채운다
+    fields = {f: getattr(account, f) for f in PayoutAccountOut.model_fields if hasattr(account, f)}
+    fields.update(
+        bank_name=bank_name(account.bank_code),
+        business_number=None if account.business_type == "INDIVIDUAL" else seller.business_number,
+    )
+    return {"status": "success", "data": PayoutAccountOut(**fields)}
+
+
+@router.get("/payout-account", summary="My settlement bank account (masked)")
+def get_payout_account(
+    db: Session = Depends(deps.get_db), current_user: User = Depends(deps.get_current_active_user),
+) -> Any:
+    return _payout_account_out(payment_service.get_payout_account(db, current_user), current_user)
+
+
+@router.put("/payout-account", summary="Register or replace my settlement bank account")
+def put_payout_account(
+    body: PayoutAccountUpdate,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_active_user),
+) -> Any:
+    return _payout_account_out(
+        payment_service.save_payout_account(db, current_user, body.model_dump()), current_user,
+    )
+
+
+@router.get("/seller-info", summary="Seller identity to show before checkout (buyer)")
+def get_seller_info(
+    transaction_id: int = Query(alias="transactionId"),
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_active_user),
+) -> Any:
+    account, seller = payment_service.get_seller_info(db, current_user, transaction_id)
+    if account is None:
+        info = SellerInfoOut(registered=False)
+    elif account.business_type == "INDIVIDUAL":
+        info = SellerInfoOut(registered=True, business_type=account.business_type)
+    else:
+        info = SellerInfoOut(
+            registered=True, business_type=account.business_type, company_name=account.company_name,
+            representative_name=account.representative_name, business_number=seller.business_number,
+            business_address=account.business_address, phone=account.phone,
+        )
+    return {"status": "success", "data": info}
+
+
 @router.get("/mine", summary="List My Payments (as buyer or seller)")
 def list_my_payments(
     role: Optional[Literal["buyer", "seller"]] = None,
@@ -121,7 +179,12 @@ def list_my_payments(
 ) -> Any:
     mine = {"buyer": Payment.buyer_id == current_user.id, "seller": Payment.seller_id == current_user.id}
     query = db.query(Payment).filter(mine[role] if role else or_(*mine.values()))
-    return _page(query, Payment.id.desc(), PaymentOut, page, limit)
+    query = query.options(
+        joinedload(Payment.transaction).options(
+            joinedload(Transaction.material), joinedload(Transaction.buyer), joinedload(Transaction.seller),
+        )
+    )
+    return _page(query, Payment.id.desc(), lambda p: payment_out(p, viewer_id=current_user.id), page, limit)
 
 
 @router.get("/tax-invoices/mine", summary="List tax invoices I issued or received")
@@ -134,7 +197,7 @@ def list_my_tax_invoices(
     query = db.query(TaxInvoice).filter(or_(
         TaxInvoice.issuer_user_id == current_user.id, TaxInvoice.recipient_user_id == current_user.id,
     ))
-    return _page(query, TaxInvoice.id.desc(), TaxInvoiceOut, page, limit)
+    return _page(query, TaxInvoice.id.desc(), TaxInvoiceOut.model_validate, page, limit)
 
 
 @router.get("/{payment_id}", summary="Get Payment (party or MODERATOR+)")
@@ -150,7 +213,7 @@ def get_payment(
         current_user, "MODERATOR"
     ):
         raise HTTPException(status_code=403, detail="Not authorized")
-    return _ok(payment)
+    return _ok(payment, current_user)
 
 
 @router.post("/{payment_id}/deliver", summary="Mark as delivered (seller or ADMIN+)")
@@ -163,7 +226,7 @@ def deliver(
 ) -> Any:
     return _ok(payment_service.mark_delivered(
         db, current_user, deps.get_client_ip(request), payment_id, body.delivery_type,
-    ))
+    ), current_user)
 
 
 @router.post("/{payment_id}/confirm-purchase", summary="Confirm purchase (buyer or ADMIN+)")
@@ -173,7 +236,9 @@ def confirm_purchase(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_active_user),
 ) -> Any:
-    return _ok(payment_service.confirm_purchase(db, current_user, deps.get_client_ip(request), payment_id))
+    return _ok(
+        payment_service.confirm_purchase(db, current_user, deps.get_client_ip(request), payment_id), current_user,
+    )
 
 
 @router.post("/{payment_id}/dispute", summary="Open a dispute (buyer or seller)")
@@ -183,4 +248,28 @@ def dispute(
     db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_active_user),
 ) -> Any:
-    return _ok(payment_service.open_dispute(db, current_user, payment_id, body.reason))
+    return _ok(payment_service.open_dispute(db, current_user, payment_id, body.reason), current_user)
+
+
+@router.put("/{payment_id}/refund-account", summary="Set refund account for a virtual-account payment (buyer)")
+def set_refund_account(
+    payment_id: int,
+    body: RefundAccountUpdate,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_active_user),
+) -> Any:
+    return _ok(payment_service.set_refund_account(
+        db, current_user, payment_id, body.bank_code, body.account_number, body.holder_name,
+    ), current_user)
+
+
+@router.post(
+    "/{payment_id}/sandbox-deposit", dependencies=_sandbox_guard,
+    summary="Sandbox only: simulate a virtual-account deposit (buyer)",
+)
+def sandbox_deposit(
+    payment_id: int,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_active_user),
+) -> Any:
+    return _ok(payment_service.simulate_deposit(db, current_user, payment_id), current_user)

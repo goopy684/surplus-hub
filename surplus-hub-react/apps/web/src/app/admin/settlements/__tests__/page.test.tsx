@@ -13,16 +13,18 @@ jest.mock('@repo/core', () => ({
   useAutoConfirmPayments: jest.fn(),
   useProcessSettlement: jest.fn(),
   useIssueTaxInvoice: jest.fn(),
+  usePaymentDisputes: jest.fn(),
+  useResolvePaymentDispute: jest.fn(),
   useUpdateCommissionSettings: jest.fn(),
 }))
 jest.mock('../../../../contexts/AuthContext', () => ({ useAuth: jest.fn() }))
 
 const MUTATIONS = [
   'useAggregateSettlements', 'useAutoConfirmPayments', 'useProcessSettlement', 'useIssueTaxInvoice',
-  'useUpdateCommissionSettings',
+  'useUpdateCommissionSettings', 'useResolvePaymentDispute',
 ] as const
 type Mutation = (typeof MUTATIONS)[number]
-type Query = 'useSettlements' | 'useSettlementSummary' | 'useCommissionSettings' | 'useTaxInvoices'
+type Query = 'useSettlements' | 'useSettlementSummary' | 'useCommissionSettings' | 'useTaxInvoices' | 'usePaymentDisputes'
 
 const mocked = core as unknown as Record<Mutation | Query, jest.Mock>
 const BUTTONS = ['집계', '자동확정', '지급 처리', '세금계산서 발행', '수수료 저장']
@@ -30,7 +32,8 @@ const mutate = Object.fromEntries(MUTATIONS.map((name) => [name, jest.fn()])) as
 
 const settlement = (over: object) => ({
   id: 1, sellerId: 7, sellerName: '한양자재', periodStart: '2026-12-21', periodEnd: '2026-12-27',
-  totalAmount: 1_000_000, commissionAmount: 35_000, netAmount: 965_000, paymentCount: 2, status: 'PENDING', ...over,
+  totalAmount: 1_000_000, commissionAmount: 35_000, netAmount: 965_000, paymentCount: 2, status: 'PENDING',
+  payoutAccountRegistered: true, bankName: '신한은행', accountNumber: '****6789', ...over,
 })
 
 const signIn = (user: object) =>
@@ -65,6 +68,7 @@ beforeEach(() => {
     }],
     total: 1,
   }))
+  mocked.usePaymentDisputes.mockReturnValue(query({ items: [], total: 0 }))
   for (const hook of MUTATIONS) {
     mutate[hook].mockReset()
     mocked[hook].mockReturnValue({ mutate: mutate[hook], isPending: false, isError: false, isSuccess: false })
@@ -142,6 +146,42 @@ describe('Admin Settlements — 동작', () => {
     expect(mutate.useUpdateCommissionSettings).toHaveBeenCalledWith({
       rate: 4.25, minAmount: 0, directAutoConfirmDays: 3, deliveryAutoConfirmDays: 7, taxInvoiceMode: 'PLATFORM_COMMISSION',
     })
+  })
+
+  it('asks for the payout account and explains each payout state', () => {
+    mocked.useSettlements.mockReturnValue(query({
+      items: [
+        settlement({}),
+        settlement({ id: 5, status: 'FAILED', payoutFailureReason: '계좌 오류' }),
+        settlement({ id: 6, status: 'PAYING' }),
+        settlement({ id: 7, payoutAccountRegistered: false }),
+      ],
+      total: 4,
+    }))
+    render(<AdminSettlementsPage />)
+    expect(screen.getByText('계좌 오류')).toBeInTheDocument()
+    expect(screen.getByText('결과 대기')).toBeInTheDocument()
+    expect(screen.getByText('정산 계좌 없음')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '다시 지급' }))
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('신한은행 ****6789'))
+    act(() => mutate.useProcessSettlement.mock.calls[0]?.[1].onSuccess({ status: 'PAYING' }))
+    expect(screen.getByRole('status')).toHaveTextContent('지급을 요청했습니다')
+  })
+
+  it('resolves disputes and blocks a refund without a refund account', () => {
+    const dispute = {
+      id: 11, materialTitle: 'H빔', amount: 10_000, buyerId: 1, sellerId: 2, disputeReason: '파손', method: 'TRANSFER',
+    }
+    mocked.usePaymentDisputes.mockReturnValue(query({
+      items: [dispute, { ...dispute, id: 12, method: 'VIRTUAL_ACCOUNT', refundAccountRegistered: false }], total: 2,
+    }))
+    render(<AdminSettlementsPage />)
+    const refunds = screen.getAllByRole('button', { name: '환불' })
+    expect(refunds[1]).toBeDisabled()
+    fireEvent.click(refunds[0]!)
+    expect(mutate.useResolvePaymentDispute.mock.calls[0]?.[0]).toEqual({ id: 11, resolution: 'REFUNDED' })
+    fireEvent.click(screen.getAllByRole('button', { name: '구매확정 처리' })[1]!)
+    expect(mutate.useResolvePaymentDispute.mock.calls[1]?.[0]).toEqual({ id: 12, resolution: 'CONFIRMED' })
   })
 
   it('filters by status from the first page', () => {

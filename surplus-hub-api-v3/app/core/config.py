@@ -1,8 +1,9 @@
 import logging
+import os
 import warnings
 
 from pydantic_settings import BaseSettings
-from typing import Optional, List
+from typing import List, Literal, Optional
 
 _DEFAULT_SECRET = "changethis_secret_key_for_jwt"
 
@@ -100,6 +101,14 @@ class Settings(BaseSettings):
     # 미설정이면 결제 웹훅은 503으로 닫힌다 (fail-closed)
     TOSS_WEBHOOK_SECRET: Optional[str] = None
     TAX_INVOICE_PROVIDER: str = "sandbox"
+    # 결제창을 여는 공개 키. PG_MODE=production인데 비어 있으면 결제를 열지 않는다
+    TOSS_CLIENT_KEY: Optional[str] = None
+    # 구매자에게 여는 결제수단. 카드를 추가할 때는 CARD를 넣고 토스 상점관리자의 결제 UI도 함께 바꾼다
+    PAYMENT_METHODS: List[Literal["TRANSFER", "VIRTUAL_ACCOUNT", "CARD"]] = ["TRANSFER", "VIRTUAL_ACCOUNT"]
+    # 기한이 지난 결제를 자동 구매확정하는 주기(분). 0이면 끈다
+    AUTO_CONFIRM_INTERVAL_MINUTES: int = 10
+    # 계좌번호 암호화 키(base64 32바이트). local/test 밖에서 비어 있으면 계좌 저장이 503으로 막힌다
+    PII_ENCRYPTION_KEY: Optional[str] = None
 
     # AI Services
     APP_ENV: str = "local"  # local | dev | stage | prod
@@ -132,6 +141,22 @@ class Settings(BaseSettings):
     # EMBEDDING_DIMENSION / the DB vector column (bge-m3 = 1024). `ollama pull bge-m3`.
     LOCAL_EMBED_MODEL: str = "bge-m3"
     LOCAL_API_KEY: str = "ollama"  # dummy; Ollama requires no auth
+
+    @property
+    def is_local_runtime(self) -> bool:
+        """개발자 PC·테스트인가. APP_ENV를 빠뜨리면 기본값 local로 배포되므로 Railway 변수도 본다."""
+        on_railway = os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_ENVIRONMENT_NAME")
+        return not on_railway and self.APP_ENV.lower() in ("local", "test")
+
+    @property
+    def payments_enabled(self) -> bool:
+        """구매자에게 결제를 열어도 되는가. sandbox는 local/test이거나 명시적으로 허용했을 때만 연다."""
+        if self.PG_MODE == "sandbox":
+            return self.is_local_runtime or self.ALLOW_SANDBOX_PAYMENTS
+        # 웹훅 비밀 키가 없으면 가상계좌 입금을 알 수 없으므로 셋이 모두 있어야 연다
+        return self.PG_MODE == "production" and bool(
+            self.TOSS_SECRET_KEY and self.TOSS_CLIENT_KEY and self.TOSS_WEBHOOK_SECRET
+        )
 
     @property
     def use_vertex(self) -> bool:
