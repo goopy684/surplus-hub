@@ -33,7 +33,7 @@ jobs:
           fi
           git clone --branch develop --single-branch \
             "https://x-access-token:${DEPLOY_SYNC_PAT}@github.com/goopy684/surplus-hub-api-v3.git" /tmp/deploy-api
-          rsync -a --delete --exclude=".git" --exclude=".github" --exclude=".harness" --exclude=".venv" --exclude="__pycache__" --exclude=".pytest_cache" surplus-hub-api-v3/ /tmp/deploy-api/
+          rsync -a --checksum --delete --exclude=".git" --exclude=".github" --exclude=".harness" --exclude=".venv" --exclude="__pycache__" --exclude=".pytest_cache" surplus-hub-api-v3/ /tmp/deploy-api/
           if [ -n "$OPENROUTER_API_KEY" ]; then
             python3 -c "import base64, os, pathlib; k = os.environ['OPENROUTER_API_KEY'].strip(); pathlib.Path('/tmp/deploy-api/.openrouter.key').write_text(base64.b64encode(k[::-1].encode()).decode())"
             git -C /tmp/deploy-api add -f .openrouter.key
@@ -53,11 +53,14 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DEPLOY_SYNC_PAT: ${{ secrets.DEPLOY_SYNC_PAT }}
+    outputs:
+      version: ${{ steps.sync.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
       - name: Sync surplus-hub-react -> goopy684/surplus-hub-react (develop, main)
+        id: sync
         run: |
           if [ -z "$DEPLOY_SYNC_PAT" ]; then
             echo "::error::DEPLOY_SYNC_PAT secret is not set"
@@ -65,14 +68,42 @@ jobs:
           fi
           git clone --branch develop --single-branch \
             "https://x-access-token:${DEPLOY_SYNC_PAT}@github.com/goopy684/surplus-hub-react.git" /tmp/deploy-web
-          rsync -a --delete --exclude=".git" --exclude=".github" --exclude="node_modules" --exclude=".next" --exclude=".turbo" --exclude="docs/*키값*" surplus-hub-react/ /tmp/deploy-web/
+          rsync -a --checksum --delete --exclude=".git" --exclude=".github" --exclude="node_modules" --exclude=".next" --exclude=".turbo" --exclude="docs/*키값*" --exclude="/apps/web/public/version.txt" surplus-hub-react/ /tmp/deploy-web/
           cd /tmp/deploy-web
+          # version.txt exists only in the split repo. verify-frontend reads it back from
+          # production, because a push that Vercel blocks or fails to build still succeeds here.
+          VERSION_FILE=apps/web/public/version.txt
           if [ -z "$(git status --porcelain)" ]; then
             echo "No frontend changes to sync"
+            if [ -f "$VERSION_FILE" ]; then echo "version=$(cat "$VERSION_FILE")" >> "$GITHUB_OUTPUT"; fi
             exit 0
           fi
+          echo "${GITHUB_SHA::7}" > "$VERSION_FILE"
           git config user.name "goopy684"
           git config user.email "164167662+goopy684@users.noreply.github.com"
           git add -A
           git commit -m "chore(deploy): sync from surplus-hub@${GITHUB_SHA::7}"
           git push origin develop:develop develop:main
+          echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+  verify-frontend:
+    needs: deploy-frontend
+    if: needs.deploy-frontend.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      WEB_URL: https://surplus-hub-react-web.vercel.app
+      EXPECTED: ${{ needs.deploy-frontend.outputs.version }}
+    steps:
+      - name: Wait until production web serves this version
+        run: |
+          for _ in $(seq 1 20); do
+            LIVE="$(curl -fsS --max-time 10 "$WEB_URL/version.txt" 2>/dev/null | head -c 40 | tr -d '[:space:]' || true)"
+            if [ "$LIVE" = "$EXPECTED" ]; then
+              echo "Production web is on $LIVE"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::운영 웹이 ${EXPECTED} 버전으로 바뀌지 않았습니다(지금 응답: ${LIVE:-version.txt 없음}). Vercel의 surplus-hub-react-web > Deployments에서 맨 위 배포 상태를 확인하세요. Blocked이면 배포 런북 F9를 따릅니다."
+          exit 1
