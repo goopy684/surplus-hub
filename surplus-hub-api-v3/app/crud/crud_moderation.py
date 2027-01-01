@@ -13,6 +13,7 @@ from app.schemas.moderation import (
     BannedWordCreate,
 )
 from app.core.permissions import ROLE_HIERARCHY
+from app.crud.crud_transaction import has_payment_in_progress
 
 
 class CRUDModeration:
@@ -115,6 +116,9 @@ class CRUDModeration:
                 .all()
             )
             for txn in active_transactions:
+                # 안전결제 대금이 걸린 거래는 여기서 취소하지 않는다. 관리자가 분쟁 처리로 환불하거나 확정한다
+                if has_payment_in_progress(db, [txn.id]):
+                    continue
                 txn.status = "CANCELLED"
                 db.add(txn)
                 # H10: release the material the cancelled transaction had locked,

@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { BROKER_NOTICE, businessInfoRows } from "@repo/core";
 import { NAV_ITEMS } from "./navItems";
 
 const HIDDEN_BOTTOM_NAV_PATTERNS = [
@@ -17,6 +18,7 @@ const HIDDEN_BOTTOM_NAV_PATTERNS = [
   /^\/sign-up(\/.*)?$/,
   /^\/forgot-password$/,
   /^\/reset-password$/,
+  /^\/payments\/app(\/.*)?$/,
 ];
 
 const HIDDEN_FOOTER_PATTERNS = [
@@ -26,10 +28,12 @@ const HIDDEN_FOOTER_PATTERNS = [
   /^\/community\/write$/,
   /^\/profile\/edit$/,
   /^\/admin(\/.*)?$/,
+  /^\/payments\/app(\/.*)?$/,
 ];
 
 export function AppFooter() {
   const pathname = usePathname();
+  const business = businessInfoRows();
 
   if (HIDDEN_FOOTER_PATTERNS.some((pattern) => pattern.test(pathname))) {
     return null;
@@ -46,7 +50,17 @@ export function AppFooter() {
           <Link href="/privacy" className="text-muted-foreground hover:text-foreground">
             개인정보 처리방침
           </Link>
+          <span className="text-border">|</span>
+          <Link href="/refund-policy" className="text-muted-foreground hover:text-foreground">
+            취소·환불 정책
+          </Link>
         </div>
+        {business.length > 0 && (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {business.map(({ label, value }) => `${label} ${value}`).join(" · ")}
+          </p>
+        )}
+        <p className="text-xs leading-relaxed text-muted-foreground">{BROKER_NOTICE}</p>
         <p className="text-xs text-muted-foreground">© 자투리. All rights reserved.</p>
       </div>
     </footer>

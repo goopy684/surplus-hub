@@ -64,6 +64,11 @@ function AppStack() {
       <Stack.Screen name="wanted/index" options={{ title: "구해요" }} />
       <Stack.Screen name="wanted/new" options={{ title: "구해요 등록" }} />
       <Stack.Screen name="wanted/[id]" options={{ title: "구매 요청" }} />
+      <Stack.Screen name="payments/index" options={{ title: "거래 내역" }} />
+      <Stack.Screen name="payments/checkout/[transactionId]" options={{ title: "안전결제" }} />
+      <Stack.Screen name="payments/[id]" options={{ title: "결제 상세" }} />
+      <Stack.Screen name="payments/payout" options={{ title: "정산 계좌" }} />
+      <Stack.Screen name="payments/return" options={{ title: "안전결제" }} />
       <Stack.Screen name="search" options={{ title: "검색" }} />
       <Stack.Screen name="notifications" options={{ title: "알림" }} />
       <Stack.Screen name="notification-settings" options={{ title: "알림 설정" }} />

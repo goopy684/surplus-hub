@@ -20,11 +20,12 @@ from app.core.config import settings
 from app.core.security import create_access_token
 from app.models.admin import AdminAuditLog
 from app.models.material import Material
-from app.models.payment import CommissionSetting, Payment, Settlement, TaxInvoice
+from app.models.payment import CommissionSetting, Payment, SellerPayoutAccount, Settlement, TaxInvoice
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.services import payment_service as svc
-from app.services.pg_provider import PGProviderError, TossPaymentsProvider, pg_provider
+from app.services.pg_provider import PGApproval, PGProviderError, TossPaymentsProvider, pg_provider
+from app.services import tax_invoice_service as tax
 from app.services.tax_invoice_provider import SandboxTaxInvoiceProvider, TaxInvoiceProviderError
 
 PAY = "/api/v1/payments"
@@ -37,7 +38,8 @@ _seq = count()
 def _clean_tables(db):
     """집계·자동확정·설정은 전역이라 앞 테스트의 행이 새지 않게 이 기능의 테이블을 비운다."""
     db.rollback()
-    for model in (TaxInvoice, Payment, Settlement, CommissionSetting):
+    # 결제 id가 1부터 다시 시작하므로 같은 id를 가리키는 감사 기록도 함께 비운다
+    for model in (TaxInvoice, Payment, Settlement, CommissionSetting, SellerPayoutAccount, AdminAuditLog):
         db.query(model).delete()
     db.commit()
     yield
@@ -53,10 +55,12 @@ def _user(db) -> tuple[User, dict]:
 class Deal:
     """거래 1건과 그 결제를 원하는 상태까지 API로 진행시킨다."""
 
-    def __init__(self, client, db, price=10_000, status="CONFIRMED", seller=None):
+    def __init__(self, client, db, price=10_000, status="CONFIRMED", seller=None, registered=True):
         self.client, self.db, self.price = client, db, price
         self.seller, self.seller_h = seller or _user(db)
         self.buyer, self.buyer_h = _user(db)
+        if registered and not db.query(SellerPayoutAccount).filter_by(user_id=self.seller.id).count():
+            assert register_account(client, self.seller_h).status_code == 200
         material = Material(
             title="H빔", description="d", price=price, seller_id=self.seller.id, category="건축자재",
             location_address="서울", location_lat=37.5, location_lng=127.0, status="ACTIVE",
@@ -163,9 +167,23 @@ def _audits(db, action, target_id) -> int:
 
 
 def _settle(client, admin_headers, deal_) -> int:
-    """집계 후 deal_이 묶인 정산 id."""
+    """집계 후 deal_이 묶인 정산 id. 지급할 수 있게 판매자 정산 계좌도 등록해 둔다."""
+    assert register_account(client, deal_.seller_h).status_code == 200
     assert client.post(f"{ADMIN}/settlements/aggregate", headers=admin_headers).status_code == 200
     return deal_.row.settlement_id
+
+
+BUSINESS = {
+    "businessType": "INDIVIDUAL_BUSINESS", "businessNumber": "120-88-00767",
+    "companyName": "반월철강", "representativeName": "김판매", "businessAddress": "경기 안산시 단원구 1",
+}
+
+
+def register_account(client, headers, **over):
+    return client.put(f"{PAY}/payout-account", headers=headers, json={
+        "businessType": "INDIVIDUAL", "phone": "010-1234-5678", "bankCode": "88",
+        "accountNumber": "110-123-456789", "holderName": "김판매", **over,
+    })
 
 
 def _process(client, headers, settlement_id):
@@ -197,7 +215,7 @@ def test_prepare_creates_pending_with_commission_snapshot(deal):
     data = d.prepare().json()["data"]
     assert data["status"] == "PENDING"
     assert (data["amount"], data["commissionRate"], data["commissionAmount"]) == (10_000, 3.5, 350)
-    assert data["pgProvider"] == "tosspayments"
+    assert data["pgProvider"] == "sandbox"
     assert d.tx.status == "CONFIRMED"  # 거래 상태 머신은 건드리지 않는다
 
 
@@ -214,7 +232,9 @@ def test_prepare_rejections(client, deal):
     assert client.post(f"{PAY}/prepare", json={"transactionId": d.tx_id, "amount": 1}).status_code in (401, 403)
 
 
-@pytest.mark.parametrize("status", ["PENDING", "ESCROW_HELD", "DELIVERED", "CONFIRMED", "DISPUTED", "SETTLED"])
+@pytest.mark.parametrize("status", [
+    "WAITING_DEPOSIT", "ESCROW_HELD", "DELIVERED", "CONFIRMED", "DISPUTED", "SETTLED",
+])
 def test_prepare_blocked_while_payment_active(deal, status):
     d = deal()
     d.prepare()
@@ -235,7 +255,7 @@ def test_prepare_race_hits_unique_index(deal, db):
     """사전 검사를 둘 다 통과한 동시 요청: uq_payments_active_transaction → 409."""
     d = deal()
     d.prepare()
-    with patch.object(svc, "_has_active_payment", return_value=False):
+    with patch.object(svc, "_active_payment", return_value=None):
         assert d.prepare().status_code == 409
     assert db.query(Payment).filter_by(transaction_id=d.tx_id).count() == 1
 
@@ -345,7 +365,9 @@ def test_payments_open_when_guard_does_not_apply(deal, env, mode, allow):
     d = deal()
     with patch.object(settings, "APP_ENV", env), patch.object(settings, "PG_MODE", mode), \
             patch.object(settings, "ALLOW_SANDBOX_PAYMENTS", allow), \
-            patch.object(pg_provider, "confirm"), patch.object(pg_provider, "cancel"):
+            patch.multiple(settings, TOSS_SECRET_KEY="sk", TOSS_CLIENT_KEY="ck", TOSS_WEBHOOK_SECRET=SECRET), \
+            patch.object(pg_provider, "confirm", return_value=PGApproval("DONE", "TRANSFER")), \
+            patch.object(pg_provider, "cancel"):
         assert d.held().cancel().json()["data"]["status"] == "REFUNDED"
 
 
@@ -768,10 +790,16 @@ def test_platform_invoice(client, db, deal, admin_headers, moderator_headers):
     assert _issue(client, admin_headers, **body).status_code == 409  # 지급 전
     _process(client, admin_headers, sid)
     assert _issue(client, moderator_headers, **body).status_code == 403
+    assert _issue(client, admin_headers, **body).status_code == 409  # 개인 판매자
+    register_account(client, d.seller_h, **BUSINESS)
+
+    def settlement():
+        return client.get(f"{ADMIN}/settlements/{sid}", headers=moderator_headers).json()["data"]
 
     with patch.object(SandboxTaxInvoiceProvider, "issue", side_effect=TaxInvoiceProviderError("장애")):
-        assert _issue(client, admin_headers, **body).status_code == 502
-    assert db.query(TaxInvoice).filter_by(settlement_id=sid).count() == 0
+        failed = _issue(client, admin_headers, **body).json()["data"]
+    assert (failed["status"], failed["providerMessage"], failed["ntsConfirmNum"]) == ("FAILED", "장애", None)
+    assert (settlement()["platformInvoiceStatus"], settlement()["platformInvoiceNum"]) == ("FAILED", None)
 
     data = _issue(client, admin_headers, **body).json()["data"]
     assert (data["totalAmount"], data["supplyAmount"], data["vatAmount"]) == (350, 318, 32)
@@ -780,14 +808,17 @@ def test_platform_invoice(client, db, deal, admin_headers, moderator_headers):
     assert _audits(db, "ISSUE_TAX_INVOICE", data["id"]) == 1
 
     assert _issue(client, admin_headers, **body).status_code == 409
-    with patch.object(svc, "_has_issued_invoice", return_value=False):  # 동시 발행 → 유니크 인덱스
+    with patch.object(tax, "_has_active_invoice", return_value=False):  # 동시 발행 → 유니크 인덱스
         assert _issue(client, admin_headers, **body).status_code == 409
-    assert db.query(TaxInvoice).filter_by(settlement_id=sid).count() == 1
+    assert db.query(TaxInvoice).filter_by(settlement_id=sid, status="ISSUED").count() == 1
 
     listed = client.get(f"{ADMIN}/tax-invoices", headers=moderator_headers).json()["data"]["items"]
     assert data["id"] in [i["id"] for i in listed]
-    detail = client.get(f"{ADMIN}/settlements/{sid}", headers=moderator_headers).json()["data"]
-    assert detail["platformInvoiceNum"] == data["ntsConfirmNum"]
+    detail = settlement()
+    assert (detail["platformInvoiceStatus"], detail["platformInvoiceNum"]) == ("ISSUED", data["ntsConfirmNum"])
+    assert detail["sellerBusinessType"] == "INDIVIDUAL_BUSINESS"
+    mine = client.get(f"{PAY}/tax-invoices/mine", headers=d.seller_h).json()["data"]
+    assert [i["id"] for i in mine] == [data["id"]]  # 실패한 요청은 판매자에게 보이지 않는다
 
 
 def test_seller_direct_invoices_for_two_buyers(client, db, deal, admin_headers):
@@ -804,10 +835,11 @@ def test_seller_direct_invoices_for_two_buyers(client, db, deal, admin_headers):
         assert (data["totalAmount"], data["supplyAmount"], data["vatAmount"]) == amounts
         assert (data["issuerUserId"], data["recipientUserId"]) == (d.seller.id, d.buyer.id)
         assert data["settlementId"] == sid
+    register_account(client, a.seller_h, **BUSINESS)
     assert _issue(client, admin_headers, issuerType="PLATFORM_COMMISSION", settlementId=sid).status_code == 200
 
     assert _issue(client, admin_headers, **body).status_code == 409
-    with patch.object(svc, "_has_issued_invoice", return_value=False):
+    with patch.object(tax, "_has_active_invoice", return_value=False):
         assert _issue(client, admin_headers, **body).status_code == 409
     assert db.query(TaxInvoice).filter_by(payment_id=a.id).count() == 1
 

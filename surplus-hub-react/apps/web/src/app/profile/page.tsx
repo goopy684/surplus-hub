@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCurrentUser, useUserStats } from "@repo/core";
+import { useCurrentUser, usePaymentConfig, useUserStats } from "@repo/core";
 import { AuthGate } from "../../components/AuthGate";
 import { useAuth } from "../../contexts/AuthContext";
 
@@ -11,6 +11,7 @@ function ProfileContent() {
   const { logout } = useAuth();
   const { data: currentUser, isLoading: isCurrentUserLoading } = useCurrentUser();
   const { data: stats, isLoading: isStatsLoading } = useUserStats(currentUser?.id);
+  const { data: paymentConfig } = usePaymentConfig();
 
   const handleSignOut = () => {
     logout();
@@ -98,6 +99,7 @@ function ProfileContent() {
   const settingsItems = [
     { label: "내 창고 보관함", href: "/triage/vault" },
     { label: "프로필 및 B2B 사업자 인증", href: "/profile/edit" },
+    ...(paymentConfig?.enabled ? [{ label: "정산 계좌", href: "/profile/payout" }] : []),
     { label: "받은 거래 후기", href: "/profile/reviews" },
     { label: "알림 설정", href: "/notifications" },
     { label: "커뮤니티", href: "/community" },

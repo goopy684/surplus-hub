@@ -3,11 +3,15 @@ import {
   aggregateSettlements,
   autoConfirmPayments,
   fetchCommissionSettings,
+  fetchPaymentDisputes,
   fetchSettlements,
   fetchSettlementSummary,
   fetchTaxInvoices,
   issueTaxInvoice,
   processSettlement,
+  syncSettlement,
+  syncTaxInvoice,
+  resolvePaymentDispute,
   updateCommissionSettings,
 } from "../api";
 import type { SettlementListParams } from "../api";
@@ -15,6 +19,8 @@ import {
   AdminPage,
   CommissionSettings,
   CommissionSettingsUpdate,
+  DisputeResolution,
+  Payment,
   Settlement,
   SettlementSummary,
   TaxInvoice,
@@ -44,6 +50,14 @@ export const useTaxInvoices = (
     queryFn: () => fetchTaxInvoices(params),
   });
 
+export const usePaymentDisputes = (
+  params: { skip?: number; limit?: number } = {}
+): UseQueryResult<AdminPage<Payment>> =>
+  useQuery<AdminPage<Payment>>({
+    queryKey: [...ROOT, "disputes", params],
+    queryFn: () => fetchPaymentDisputes(params),
+  });
+
 const useSettlementMutation = <TData, TInput>(
   mutationFn: (input: TInput) => Promise<TData>
 ): UseMutationResult<TData, Error, TInput> => {
@@ -62,8 +76,17 @@ export const useAutoConfirmPayments = () =>
 
 export const useProcessSettlement = () => useSettlementMutation<Settlement, number>((id) => processSettlement(id));
 
+export const useSyncSettlement = () => useSettlementMutation<Settlement, number>((id) => syncSettlement(id));
+
 export const useUpdateCommissionSettings = () =>
   useSettlementMutation<CommissionSettings, CommissionSettingsUpdate>((body) => updateCommissionSettings(body));
 
 export const useIssueTaxInvoice = () =>
   useSettlementMutation<TaxInvoice, TaxInvoiceIssueInput>((body) => issueTaxInvoice(body));
+
+export const useSyncTaxInvoice = () => useSettlementMutation<TaxInvoice, number>((id) => syncTaxInvoice(id));
+
+export const useResolvePaymentDispute = () =>
+  useSettlementMutation<Payment, { id: number; resolution: DisputeResolution; note?: string }>((body) =>
+    resolvePaymentDispute(body)
+  );

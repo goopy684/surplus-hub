@@ -29,3 +29,6 @@ def setup_logging():
     # Reduce noise from libraries
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    # httpx는 요청 URL을 INFO로 남긴다. 국세청 조회처럼 키가 URL에 들어가는 호출이 있어 끈다
+    for name in ("httpx", "httpx2"):
+        logging.getLogger(name).setLevel(logging.WARNING)

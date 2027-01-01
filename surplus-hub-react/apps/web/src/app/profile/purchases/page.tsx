@@ -1,8 +1,18 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCurrentUser, useMyTransactions, useCompleteTransaction, useCreateReview } from "@repo/core";
+import {
+  canCheckout,
+  isPaymentInProgress,
+  paymentStatusLabel,
+  useCompleteTransaction,
+  useCreateReview,
+  useCurrentUser,
+  useMyTransactions,
+  usePaymentConfig,
+} from "@repo/core";
 import { AuthGate } from "../../../components/AuthGate";
 import { apiErrorDetail } from "../../../utils/apiError";
 
@@ -26,6 +36,7 @@ function PurchasesContent() {
   const router = useRouter();
   const { data: currentUser } = useCurrentUser();
   const { data, isLoading } = useMyTransactions({ limit: 50 });
+  const { data: paymentConfig } = usePaymentConfig();
   const completeMutation = useCompleteTransaction();
   const reviewMutation = useCreateReview();
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -75,6 +86,7 @@ function PurchasesContent() {
           {purchases.map((tx) => {
             const st = statusLabel(tx.status);
             const isReviewed = Boolean(tx.hasReviewed) || reviewedTxIds.has(tx.id);
+            const payable = canCheckout(tx, paymentConfig);
             return (
               <div key={tx.id} className="bg-surface px-4 py-3">
                 <div className="flex items-start justify-between gap-3">
@@ -90,13 +102,33 @@ function PurchasesContent() {
                       <span className="ml-0.5 text-sm font-medium text-muted-foreground">원</span>
                     </p>
                     <span className={`inline-block rounded-chip px-2 py-0.5 text-xs font-semibold ${st.color}`}>{st.text}</span>
-                    {tx.status === "CONFIRMED" && (
+                    {tx.payment && tx.payment.status !== "PENDING" && (
+                      <Link
+                        href={`/payments/${tx.payment.id}`}
+                        className="mt-1 inline-flex min-h-[44px] items-center rounded-btn border border-line bg-surface px-3 text-xs font-bold text-foreground hover:bg-field focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        {paymentStatusLabel(tx.payment.status, "buyer")} · 상세
+                      </Link>
+                    )}
+                    {payable && (
+                      <Link
+                        href={`/payments/checkout/${tx.id}`}
+                        className="mt-1 inline-flex min-h-[48px] items-center rounded-btn bg-primary px-4 text-xs font-bold text-primary-foreground hover:bg-primary-dark active:bg-primary-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        결제하기
+                      </Link>
+                    )}
+                    {tx.status === "CONFIRMED" && !isPaymentInProgress(tx.payment?.status) && (
                       <button
                         onClick={() => handleComplete(tx.id)}
                         disabled={pendingId === tx.id}
-                        className="mt-1 rounded-btn bg-primary px-3 py-1.5 text-xs font-bold text-primary-foreground hover:bg-primary-dark disabled:opacity-50 min-h-[48px] active:bg-primary-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className={`mt-1 min-h-[48px] rounded-btn px-3 py-1.5 text-xs font-bold disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                          payable
+                            ? "border border-line bg-surface text-foreground hover:bg-field"
+                            : "bg-primary text-primary-foreground hover:bg-primary-dark active:bg-primary-dark"
+                        }`}
                       >
-                        {pendingId === tx.id ? "처리중..." : "완료"}
+                        {pendingId === tx.id ? "처리중..." : payable ? "직접 거래 완료" : "완료"}
                       </button>
                     )}
                     {tx.status === "COMPLETED" && !isReviewed && (

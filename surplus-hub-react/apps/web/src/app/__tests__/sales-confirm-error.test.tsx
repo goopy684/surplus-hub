@@ -7,6 +7,7 @@ jest.mock('@repo/core', () => ({
   useConfirmTransaction: jest.fn(),
   useCurrentUser: jest.fn(),
   useMyTransactions: jest.fn(),
+  usePaymentConfig: () => ({ data: undefined }),
 }))
 jest.mock('next/navigation', () => ({
   useRouter: () => ({ push: jest.fn(), replace: jest.fn(), back: jest.fn() }),

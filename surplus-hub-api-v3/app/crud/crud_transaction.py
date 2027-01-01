@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.crud.base import CRUDBase
 from app.models.chat import ChatRoom
 from app.models.material import Material
+from app.models.payment import IN_PROGRESS_STATUSES, Payment
 from app.models.transaction import Transaction
 from app.schemas.transaction import TransactionCreate
 
@@ -34,6 +35,15 @@ def confirmed_quantity(db: Session, material: Material, exclude_id: Optional[int
     if exclude_id is not None:
         query = query.filter(Transaction.id != exclude_id)
     return query.scalar()
+
+
+def has_payment_in_progress(db: Session, transaction_ids: List[int]) -> bool:
+    """안전결제로 받은(또는 입금을 기다리는) 돈이 걸려 있어 결제 밖에서 끝내면 안 되는 거래가 있는가."""
+    if not transaction_ids:
+        return False
+    return db.query(Payment.id).filter(
+        Payment.transaction_id.in_(transaction_ids), Payment.status.in_(IN_PROGRESS_STATUSES),
+    ).first() is not None
 
 
 def lock_material(db: Session, material_id: int) -> Optional[Material]:
@@ -146,6 +156,9 @@ class CRUDTransaction(CRUDBase[Transaction, TransactionCreate, dict]):
         db.refresh(db_obj, with_for_update=True)
         if db_obj.status != "CONFIRMED":
             raise ValueError("확정된 거래만 완료할 수 있습니다")
+        # 구매확정이 끝난 결제는 IN_PROGRESS가 아니므로 결제 서비스가 부르는 완료는 통과한다
+        if has_payment_in_progress(db, [db_obj.id]):
+            raise ValueError("안전결제로 진행 중인 거래입니다. 구매확정을 하면 자동으로 완료됩니다")
         sold = False
         if material:
             remaining = material.quantity or 1
@@ -205,7 +218,9 @@ class CRUDTransaction(CRUDBase[Transaction, TransactionCreate, dict]):
         open_txs = db.query(Transaction).filter(
             Transaction.material_id == material.id,
             Transaction.status.in_(("PENDING", "CONFIRMED")),
-        ).all()
+        ).order_by(Transaction.id).with_for_update().all()
+        if has_payment_in_progress(db, [t.id for t in open_txs]):
+            raise StockConflictError("안전결제로 진행 중인 거래가 있어 판매완료로 바꿀 수 없습니다")
         sale = next((t for t in open_txs if t.buyer_id == buyer_id), None)
         for t in open_txs:
             if t is not sale:
@@ -225,6 +240,23 @@ class CRUDTransaction(CRUDBase[Transaction, TransactionCreate, dict]):
             db.add(sale)
         sale.status = "COMPLETED"
         sale.completed_at = now
+
+    def cancel_refunded(self, db: Session, *, transaction_id: int) -> None:
+        """안전결제가 환불된 거래를 취소하고, 이 거래가 예약해 둔 매물을 다시 판매중으로 돌린다."""
+        tx = self.get(db, id=transaction_id)
+        if tx is None:
+            return
+        material = lock_material(db, tx.material_id)
+        db.refresh(tx, with_for_update=True)
+        if tx.status == "CONFIRMED":
+            tx.status = "CANCELLED"
+            db.flush()
+            others = db.query(Transaction.id).filter(
+                Transaction.material_id == tx.material_id, Transaction.status.in_(("PENDING", "CONFIRMED")),
+            ).first()
+            if material and material.status == "RESERVED" and others is None:
+                material.status = "ACTIVE"
+        db.commit()
 
     def cancel_completed(self, db: Session, *, material_id: int) -> None:
         """Seller put a SOLD listing back on sale: the sale didn't happen. Caller commits.

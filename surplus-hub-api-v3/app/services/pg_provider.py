@@ -7,13 +7,16 @@ PG_MODE=sandbox는 외부 호출 없이 승인·취소를 흉내 낸다(과금 �
 import base64
 import hashlib
 import hmac
-from datetime import datetime, timezone
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional, Protocol
 from urllib.parse import quote
 
 import httpx
 
 from app.core.config import settings
+from app.models import payment as m
 
 TOSS_API_BASE = "https://api.tosspayments.com/v1/payments"
 WEBHOOK_TOLERANCE_SECONDS = 300
@@ -23,12 +26,69 @@ class PGProviderError(Exception):
     """PG가 요청을 거절했거나 응답을 확인할 수 없음 (API 502). 결제 상태를 바꾸면 안 된다."""
 
 
+DONE = "DONE"
+WAITING_FOR_DEPOSIT = "WAITING_FOR_DEPOSIT"  # 가상계좌 발급 완료, 입금 전
+SANDBOX_VIRTUAL_ACCOUNT_PREFIX = "sandbox-vbank-"
+KST = timezone(timedelta(hours=9))
+
+# 토스 Payment.method(한글) → 우리 코드. 없는 수단은 OTHER
+_METHODS = {"계좌이체": m.TRANSFER, "가상계좌": m.VIRTUAL_ACCOUNT, "카드": m.CARD, "간편결제": m.CARD}
+
+
+@dataclass(frozen=True)
+class VirtualAccount:
+    bank_code: str
+    account_number: str
+    due_at: Optional[datetime]
+
+
+@dataclass(frozen=True)
+class PGApproval:
+    """승인 결과. status는 DONE 또는 WAITING_FOR_DEPOSIT."""
+
+    status: str
+    method: str
+    virtual_account: Optional[VirtualAccount] = None
+
+
+@dataclass(frozen=True)
+class RefundAccount:
+    bank_code: str
+    account_number: str
+    holder_name: str
+
+
+def parse_approval(data: dict) -> PGApproval:
+    """토스 Payment 객체에서 우리가 저장하는 값만 뽑는다."""
+    raw = data.get("virtualAccount")
+    account = None
+    if isinstance(raw, dict) and raw.get("accountNumber"):
+        account = VirtualAccount(
+            bank_code=str(raw.get("bankCode") or ""), account_number=str(raw["accountNumber"]),
+            due_at=_parse_kst(raw.get("dueDate")),
+        )
+    return PGApproval(
+        status=str(data.get("status")), method=_METHODS.get(data.get("method"), m.OTHER), virtual_account=account,
+    )
+
+
+def _parse_kst(value: Any) -> Optional[datetime]:
+    """토스 dueDate는 시간대 표기가 없는 한국 시간이다."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=KST)).astimezone(timezone.utc)
+
+
 class PGProvider(Protocol):
     name: str
 
-    def confirm(self, *, payment_key: str, order_id: str, amount: int) -> None: ...
+    def confirm(self, *, payment_key: str, order_id: str, amount: int) -> PGApproval: ...
 
-    def cancel(self, *, payment_key: str, reason: str) -> None: ...
+    def cancel(
+        self, *, payment_key: str, reason: str, refund_account: Optional[RefundAccount] = None,
+    ) -> None: ...
 
     def get_payment(self, *, payment_key: str) -> Optional[dict]: ...
 
@@ -38,26 +98,55 @@ class PGProvider(Protocol):
 
 
 class TossPaymentsProvider:
-    name = "tosspayments"
+    @property
+    def name(self) -> str:
+        """결제마다 남기는 승인 환경. 모드나 키를 바꾼 뒤 예전 결제를 다른 환경에서 환불하거나 지급하지 않게 한다."""
+        if settings.PG_MODE == "sandbox":
+            return "sandbox"
+        return "tosspayments-test" if (settings.TOSS_SECRET_KEY or "").startswith("test_") else "tosspayments"
 
-    def confirm(self, *, payment_key: str, order_id: str, amount: int) -> None:
+    def confirm(self, *, payment_key: str, order_id: str, amount: int) -> PGApproval:
         if self._sandbox():
-            return
-        # 멱등키: 타임아웃 뒤 재시도해도 이중 승인되지 않는다
+            return self._sandbox_approval(payment_key)
+        # 멱등키: 타임아웃 뒤 재시도해도 이중 승인되지 않는다. 실패한 결제를 같은 주문으로 다시 시도하면
+        # paymentKey가 새로 나오므로, 앞선 실패 응답이 되돌아오지 않게 paymentKey로 구분한다
         data = self._post(
             "/confirm", {"paymentKey": payment_key, "orderId": order_id, "amount": amount},
-            idempotency_key=f"confirm-{order_id}",
+            idempotency_key=f"confirm-{payment_key}",
         )
-        if data.get("status") != "DONE" or data.get("totalAmount") != amount:
+        approval = parse_approval(data)
+        if approval.status not in (DONE, WAITING_FOR_DEPOSIT) or data.get("totalAmount") != amount:
             raise PGProviderError("PG 승인 응답이 주문과 일치하지 않습니다")
+        if approval.status == WAITING_FOR_DEPOSIT and approval.virtual_account is None:
+            raise PGProviderError("PG 응답에 가상계좌 정보가 없습니다")
+        return approval
 
-    def cancel(self, *, payment_key: str, reason: str) -> None:
+    @staticmethod
+    def _sandbox_approval(payment_key: str) -> PGApproval:
+        """sandbox는 결제 키 접두어로 수단을 고른다. 계좌번호는 실제로 쓸 수 없는 값이다."""
+        if not payment_key.startswith(SANDBOX_VIRTUAL_ACCOUNT_PREFIX):
+            return PGApproval(DONE, m.TRANSFER)
+        return PGApproval(WAITING_FOR_DEPOSIT, m.VIRTUAL_ACCOUNT, VirtualAccount(
+            bank_code="20", account_number=f"000{uuid.uuid4().int % 10**11:011d}",
+            due_at=datetime.now(timezone.utc) + timedelta(days=3),
+        ))
+
+    def cancel(
+        self, *, payment_key: str, reason: str, refund_account: Optional[RefundAccount] = None,
+    ) -> None:
         if self._sandbox():
             return
-        data = self._post(
-            f"/{quote(payment_key, safe='')}/cancel", {"cancelReason": reason},
-            idempotency_key=f"cancel-{payment_key}",
-        )
+        body: dict[str, Any] = {"cancelReason": reason}
+        idempotency_key = f"cancel-{payment_key}"
+        if refund_account:  # 입금된 가상계좌만 필요하다
+            account = {
+                "bank": refund_account.bank_code, "accountNumber": refund_account.account_number,
+                "holderName": refund_account.holder_name,
+            }
+            body["refundReceiveAccount"] = account
+            # 계좌를 고쳐 다시 요청하면 새 요청이어야 한다. 같은 멱등키면 앞선 실패 응답이 돌아온다
+            idempotency_key += "-" + hashlib.sha256("|".join(account.values()).encode()).hexdigest()[:16]
+        data = self._post(f"/{quote(payment_key, safe='')}/cancel", body, idempotency_key=idempotency_key)
         if data.get("status") != "CANCELED":
             raise PGProviderError("PG 취소가 완료되지 않았습니다")
 

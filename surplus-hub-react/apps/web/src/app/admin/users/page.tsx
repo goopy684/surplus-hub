@@ -178,6 +178,10 @@ function UserDetailDrawer({ user, onClose }: UserDetailDrawerProps) {
           </div>
           <div className="space-y-2 rounded-thumb bg-muted p-4 text-sm">
             <div className="flex justify-between">
+              <span className="text-muted-foreground">회원 번호</span>
+              <span className="text-foreground tabular">{user.id}</span>
+            </div>
+            <div className="flex justify-between">
               <span className="text-muted-foreground">역할</span>
               {head.adminRole ? (
                 <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${ROLE_COLORS[head.adminRole]}`}>

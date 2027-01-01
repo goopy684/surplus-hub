@@ -1,8 +1,10 @@
 import logging
+import os
+import re
 import warnings
 
 from pydantic_settings import BaseSettings
-from typing import Optional, List
+from typing import List, Literal, Optional
 
 _DEFAULT_SECRET = "changethis_secret_key_for_jwt"
 
@@ -99,7 +101,32 @@ class Settings(BaseSettings):
     TOSS_SECRET_KEY: Optional[str] = None
     # 미설정이면 결제 웹훅은 503으로 닫힌다 (fail-closed)
     TOSS_WEBHOOK_SECRET: Optional[str] = None
+    # sandbox | bolta. 실제 결제를 여는 동안 sandbox면 세금계산서를 발행할 수 없다 (가짜 승인번호 방지)
     TAX_INVOICE_PROVIDER: str = "sandbox"
+    BOLTA_API_KEY: Optional[str] = None  # test_... | live_...
+    BOLTA_WEBHOOK_SECRET: Optional[str] = None  # whsec_...
+    # 세금계산서에 공급자로 적히는 플랫폼 사업자 정보
+    PLATFORM_BUSINESS_NUMBER: Optional[str] = None  # 숫자 10자리
+    PLATFORM_COMPANY_NAME: Optional[str] = None
+    PLATFORM_REPRESENTATIVE: Optional[str] = None
+    PLATFORM_ADDRESS: Optional[str] = None
+    PLATFORM_INVOICE_EMAIL: Optional[str] = None
+    # 결제창을 여는 공개 키. PG_MODE=production인데 비어 있으면 결제를 열지 않는다
+    TOSS_CLIENT_KEY: Optional[str] = None
+    # 지급대행 계약이 끝나고 보안 키를 받은 뒤 켠다. 꺼져 있으면 운영에서 정산 지급을 요청할 수 없다
+    TOSS_PAYOUTS_ENABLED: bool = False
+    # 국세청 사업자 상태조회 키(공공데이터포털의 "일반 인증키(Decoding)"). 없으면 체크섬만 확인한다
+    NTS_API_KEY: Optional[str] = None
+    # 구매자에게 여는 결제수단. 카드를 추가할 때는 CARD를 넣고 토스 상점관리자의 결제 UI도 함께 바꾼다
+    PAYMENT_METHODS: List[Literal["TRANSFER", "VIRTUAL_ACCOUNT", "CARD"]] = ["TRANSFER", "VIRTUAL_ACCOUNT"]
+    # 안전결제를 열 판매자의 회원 id. 비어 있으면 모두에게 연다. [0]이면 진행 중인 결제는 두고 새 결제만 멈춘다
+    PAYMENT_SELLER_IDS: List[int] = []
+    # 안전결제 한 건의 최대 금액(원). 0이면 제한하지 않는다
+    PAYMENT_MAX_AMOUNT: int = 0
+    # 기한이 지난 결제를 자동 구매확정하는 주기(분). 0이면 끈다
+    AUTO_CONFIRM_INTERVAL_MINUTES: int = 10
+    # 계좌번호 암호화 키(base64 32바이트). local/test 밖에서 비어 있으면 계좌 저장이 503으로 막힌다
+    PII_ENCRYPTION_KEY: Optional[str] = None
 
     # AI Services
     APP_ENV: str = "local"  # local | dev | stage | prod
@@ -132,6 +159,54 @@ class Settings(BaseSettings):
     # EMBEDDING_DIMENSION / the DB vector column (bge-m3 = 1024). `ollama pull bge-m3`.
     LOCAL_EMBED_MODEL: str = "bge-m3"
     LOCAL_API_KEY: str = "ollama"  # dummy; Ollama requires no auth
+
+    @property
+    def is_local_runtime(self) -> bool:
+        """개발자 PC·테스트인가. APP_ENV를 빠뜨리면 기본값 local로 배포되므로 Railway 변수도 본다."""
+        on_railway = os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_ENVIRONMENT_NAME")
+        return not on_railway and self.APP_ENV.lower() in ("local", "test")
+
+    @property
+    def payments_limited(self) -> bool:
+        """일부 판매자나 금액에만 결제를 열었는가 (소액 파일럿)."""
+        return bool(self.PAYMENT_SELLER_IDS) or self.PAYMENT_MAX_AMOUNT > 0
+
+    def accepts_payment(self, seller_id: int, price: int) -> bool:
+        """이 거래에 안전결제를 쓸 수 있는가."""
+        return (
+            self.payments_enabled and price > 0
+            and (not self.PAYMENT_SELLER_IDS or seller_id in self.PAYMENT_SELLER_IDS)
+            and (self.PAYMENT_MAX_AMOUNT <= 0 or price <= self.PAYMENT_MAX_AMOUNT)
+        )
+
+    @property
+    def payments_enabled(self) -> bool:
+        """구매자에게 결제를 열어도 되는가. sandbox는 local/test이거나 명시적으로 허용했을 때만 연다."""
+        if self.PG_MODE == "sandbox":
+            return self.is_local_runtime or self.ALLOW_SANDBOX_PAYMENTS
+        # 웹훅 비밀 키가 없으면 가상계좌 입금을 알 수 없으므로 셋이 모두 있어야 연다
+        return self.PG_MODE == "production" and bool(
+            self.TOSS_SECRET_KEY and self.TOSS_CLIENT_KEY and self.TOSS_WEBHOOK_SECRET
+        )
+
+    @property
+    def real_payments(self) -> bool:
+        """실제 돈이 오가는가. 토스 테스트 키로 production 흐름을 시험할 때는 아니다."""
+        return self.PG_MODE == "production" and not (self.TOSS_SECRET_KEY or "").startswith("test_")
+
+    @property
+    def bolta_ready(self) -> bool:
+        return bool(
+            self.BOLTA_API_KEY and re.fullmatch(r"\d{10}", self.PLATFORM_BUSINESS_NUMBER or "")
+            and self.PLATFORM_COMPANY_NAME and self.PLATFORM_REPRESENTATIVE and self.PLATFORM_INVOICE_EMAIL
+        )
+
+    @property
+    def toss_payouts_ready(self) -> bool:
+        """지급대행을 부를 수 있는가. 웹훅 비밀 키가 요청 본문을 암호화하는 보안 키(16진수 64자)이기도 하다."""
+        return self.TOSS_PAYOUTS_ENABLED and self.PG_MODE == "production" and bool(
+            self.TOSS_SECRET_KEY and re.fullmatch(r"[0-9a-fA-F]{64}", self.TOSS_WEBHOOK_SECRET or "")
+        )
 
     @property
     def use_vertex(self) -> bool:

@@ -267,6 +267,8 @@ def update_material_status(
     was_active = material.status == "ACTIVE"
     try:
         updated = crud_material.update_status(db, db_obj=material, status=status, buyer_id=body.buyer_id)
+    except StockConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not was_active:

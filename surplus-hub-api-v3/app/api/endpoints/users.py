@@ -1,5 +1,4 @@
 from typing import Any, Optional
-import re
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -7,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app import schemas
 from app.api import deps
+from app.services.business_registry import BusinessLookupError, verify_business_number
 from app.crud.crud_user import crud_user
 from app.crud.crud_like import crud_material_like
 from app.crud.crud_subscription import crud_subscription
@@ -24,23 +24,6 @@ class BusinessVerifyRequest(BaseModel):
 
     model_config = {"populate_by_name": True}
 
-
-def validate_korean_business_number(raw: str) -> str:
-    """Validate 10-digit Korean Business Registration Number (사업자등록번호) checksum."""
-    digits = re.sub(r"[\s-]", "", raw or "")
-    if len(digits) != 10 or not digits.isdigit() or digits.startswith("000"):
-        raise ValueError("유효하지 않은 사업자등록번호 형식입니다. (10자리 숫자 필요)")
-
-    weights = [1, 3, 7, 1, 3, 7, 1, 3, 5]
-    nums = [int(c) for c in digits]
-    checksum = sum(nums[i] * weights[i] for i in range(9))
-    checksum += (nums[8] * 5) // 10
-    expected_check_digit = (10 - (checksum % 10)) % 10
-
-    if nums[9] != expected_check_digit:
-        raise ValueError("사업자등록번호 진위 확인(체크섬)에 실패했습니다. 번호를 다시 확인해주세요.")
-
-    return f"{digits[:3]}-{digits[3:5]}-{digits[5:]}"
 
 @router.get("/", summary="List Users", description="Retrieve a list of users (Admin only)")
 def read_users(
@@ -187,7 +170,9 @@ def verify_business(
     current_user: User = Depends(deps.get_current_active_user),
 ) -> Any:
     try:
-        formatted_number = validate_korean_business_number(verify_in.business_number)
+        number = verify_business_number(verify_in.business_number)
+    except BusinessLookupError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -226,7 +211,7 @@ def verify_business(
         "status": "success",
         "data": {
             **user_data.model_dump(),
-            "businessNumber": formatted_number,
+            "businessNumber": f"{number[:3]}-{number[3:5]}-{number[5:]}",
             "isBusinessVerified": True,
         },
     }

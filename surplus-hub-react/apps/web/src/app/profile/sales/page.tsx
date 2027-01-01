@@ -1,8 +1,17 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCurrentUser, useMyTransactions, useConfirmTransaction } from "@repo/core";
+import {
+  paymentStatusLabel,
+  useConfirmTransaction,
+  useCurrentUser,
+  useMyTransactions,
+  needsPayoutAccount,
+  usePaymentConfig,
+  usePayoutAccount,
+} from "@repo/core";
 import { AuthGate } from "../../../components/AuthGate";
 import { apiErrorDetail } from "../../../utils/apiError";
 
@@ -24,11 +33,32 @@ const statusLabel = (status: string) => {
 
 const ITEMS_PER_PAGE = 20;
 
+/** 정산 정보가 없으면 구매자가 결제할 수 없다. 이미 등록했거나 결제가 닫혀 있으면 아무것도 보이지 않는다. */
+function PayoutAccountBanner() {
+  const { data: account, isSuccess } = usePayoutAccount();
+  if (!isSuccess || account) return null;
+  return (
+    <div className="mx-4 mt-4 rounded-card border border-line-2 bg-surface p-4">
+      <p className="text-sm font-bold text-foreground">정산 계좌를 등록해 주세요</p>
+      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+        등록해야 구매자가 안전결제로 결제하고, 판매 대금을 받을 수 있습니다.
+      </p>
+      <Link
+        href="/profile/payout"
+        className="mt-3 inline-flex min-h-[44px] items-center rounded-btn border border-line bg-surface px-4 text-sm font-bold text-foreground hover:bg-field focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        정산 계좌 등록
+      </Link>
+    </div>
+  );
+}
+
 function SalesContent() {
   const router = useRouter();
   const { data: currentUser } = useCurrentUser();
   const [page, setPage] = useState(1);
   const { data, isLoading } = useMyTransactions({ limit: ITEMS_PER_PAGE, offset: (page - 1) * ITEMS_PER_PAGE, role: "seller" });
+  const { data: paymentConfig } = usePaymentConfig();
   const confirmMutation = useConfirmTransaction();
   const [pendingId, setPendingId] = useState<string | null>(null);
 
@@ -54,6 +84,8 @@ function SalesContent() {
         </button>
         <h1 className="text-[17px] font-extrabold tracking-[-0.4px] text-foreground">판매 내역</h1>
       </div>
+
+      {needsPayoutAccount(paymentConfig, sales) && <PayoutAccountBanner />}
 
       {isLoading ? (
         <div className="flex items-center justify-center py-20">
@@ -88,6 +120,14 @@ function SalesContent() {
                         <span className="ml-0.5 text-xs font-medium text-muted-foreground">원</span>
                       </p>
                       <span className={`inline-block rounded-chip px-2 py-0.5 text-xs font-semibold ${st.color}`}>{st.text}</span>
+                      {tx.payment && tx.payment.status !== "PENDING" && (
+                        <Link
+                          href={`/payments/${tx.payment.id}`}
+                          className="mt-1 inline-flex min-h-[44px] items-center rounded-btn border border-line bg-surface px-3 text-xs font-bold text-foreground hover:bg-field focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          {paymentStatusLabel(tx.payment.status, "seller")} · 상세
+                        </Link>
+                      )}
                       {tx.status === "PENDING" && (
                         <button
                           onClick={() => handleConfirm(tx.id)}
