@@ -3,6 +3,10 @@
 # Surplus Hub API v3 실행 스크립트
 
 echo "=== Surplus Hub API v3 시작 ==="
+if [ ! -f .env ]; then
+    echo ".env가 없어 .env.example을 복사합니다."
+    cp .env.example .env
+fi
 echo "1. Docker 컨테이너로 실행 (권장)"
 echo "2. 로컬 파이썬 가상환경으로 실행"
 read -p "실행 방식을 선택하세요 (1/2): " choice
